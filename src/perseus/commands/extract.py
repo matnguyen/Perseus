@@ -75,58 +75,187 @@ TOKEN_RE = re.compile(
 
 def collect_unique_taxids(
     file_path,
+    *,
+    raw=False,
+    row_ids=None,
 ):
     """
-    Lightweight first pass.
+    Collect distinct taxids from Kraken2 k-mer assignments.
 
-    Does NOT build:
-        sequence -> taxid -> count
+    Parameters
+    ----------
+    file_path : str or Path
+        Kraken2 output file.
 
-    It only collects the distinct taxids needed for
-    taxonomy precomputation.
+    raw : bool
+        Return raw taxids without individual normalization.
+
+    row_ids : set or None
+        Optionally collect numeric sequence-level Kraken2
+        assignments for bulk normalization.
+
+    Returns
+    -------
+    set
+        Unique k-mer taxids.
     """
 
-    taxids = set()
+    ids = set()
 
     with open(
         file_path,
-        "r",
         encoding="utf-8",
         errors="replace",
     ) as fh:
 
         for line in fh:
 
-            parts = (
-                line.rstrip("\n")
-                .split("\t", 4)
+            parts = line.split(
+                "\t",
+                4,
             )
 
             if len(parts) < 5:
                 continue
 
-            kmers = parts[4]
+            # =================================================
+            # Collect sequence-level taxonomy assignments.
+            # =================================================
 
-            for match in TOKEN_RE.finditer(
-                kmers
+            if (
+                row_ids is not None
+                and parts[0] == "C"
             ):
 
                 try:
-                    tid = normalize_taxid(
-                        int(
-                            match.group(1)
-                        )
+                    row_ids.add(
+                        int(parts[2])
                     )
 
-                except Exception:
+                except ValueError:
+                    pass
+
+            # =================================================
+            # Collect raw k-mer taxids.
+            #
+            # Defer normalization until all unique taxids
+            # have been identified.
+            # =================================================
+
+            for match in TOKEN_RE.finditer(
+                parts[4]
+            ):
+
+                try:
+
+                    ids.add(
+                        int(match[1])
+                    )
+
+                except ValueError:
                     continue
 
-                if tid is not None:
-                    taxids.add(
-                        int(tid)
+    # ========================================================
+    # Optimized extraction path.
+    # ========================================================
+
+    if raw:
+        return ids
+
+    # ========================================================
+    # Preserve normalized output for existing callers.
+    # ========================================================
+
+    return {
+        t
+        for tid in ids
+        if (
+            t := normalize_taxid(tid)
+        ) is not None
+    }
+
+
+def build_normalization_map(
+    ids,
+    ncbi,
+):
+    """
+    Normalize taxids using bulk lineage retrieval.
+
+    Live taxids are resolved in batches. Missing and merged
+    taxids fall back to ETE3's scalar lineage lookup.
+
+    Returns
+    -------
+    dict[int, int]
+        Raw taxid to normalized taxid mapping.
+    """
+
+    result = {}
+
+    source = iter(ids)
+
+    bulk = getattr(
+        ncbi,
+        "get_lineage_translator",
+        None,
+    )
+
+    # ========================================================
+    # Process unique taxids in bounded batches.
+    # ========================================================
+
+    for batch in iter(
+        lambda: list(
+            islice(
+                source,
+                512,
+            )
+        ),
+        [],
+    ):
+
+        paths = (
+            bulk(batch)
+            if callable(bulk)
+            else {}
+        )
+
+        for tid in batch:
+
+            path = paths.get(tid)
+
+            # ------------------------------------------------
+            # Bulk ETE3 queries can omit merged taxids.
+            #
+            # Use scalar retrieval for those cases to preserve
+            # ETE3's existing merged-taxid resolution.
+            # ------------------------------------------------
+
+            if not path and tid:
+
+                try:
+
+                    path = ncbi.get_lineage(
+                        tid
                     )
 
-    return taxids
+                except ValueError:
+
+                    path = None
+
+            # ------------------------------------------------
+            # Keep unresolved taxids unchanged.
+            # Preserve taxid zero.
+            # ------------------------------------------------
+
+            result[tid] = (
+                int(path[-1])
+                if path and tid
+                else tid
+            )
+
+    return result
 
 
 def read_kraken_file(
@@ -166,11 +295,48 @@ def read_kraken_file(
         "Collecting unique taxids..."
     )
 
-    all_taxids = (
-        collect_unique_taxids(
-            file_path
-        )
+    # ========================================================
+    # Collect distinct raw k-mer and sequence-level taxids.
+    # ========================================================
+
+    row_ids = set()
+
+    raw_ids = collect_unique_taxids(
+        file_path,
+        raw=True,
+        row_ids=row_ids,
     )
+
+    # ========================================================
+    # Initialize the taxonomy database before normalization.
+    # ========================================================
+
+    globals_mod.NCBI = get_ncbi(
+        db_path
+    )
+
+    # ========================================================
+    # Normalize all distinct taxids in bulk.
+    # ========================================================
+
+    normalization = build_normalization_map(
+        raw_ids | row_ids,
+        globals_mod.NCBI,
+    )
+
+    # ========================================================
+    # Preserve the original precomputation taxid set.
+    #
+    # Sequence-level IDs are included in normalization,
+    # but only k-mer taxids determine feature precomputation.
+    # ========================================================
+
+    all_taxids = {
+        normalization[tid]
+        for tid in raw_ids
+    }
+
+    del raw_ids, row_ids
 
     if not all_taxids:
         raise RuntimeError(
@@ -245,10 +411,6 @@ def read_kraken_file(
 
     if nprocs <= 1:
 
-        globals_mod.NCBI = get_ncbi(
-            db_path
-        )
-
         store_records(
             map(
                 fetch_feature_maps_batch,
@@ -320,9 +482,13 @@ def read_kraken_file(
         exist_ok=True,
     )
 
-    # Existing init_worker accepts tax_context.
-    # Feature extraction no longer needs the huge map.
-    tax_context = {}
+    # ========================================================
+    # Share the normalization lookup with extraction workers.
+    # ========================================================
+
+    tax_context = {
+        "normalization": normalization,
+    }
 
     manager = mp.Manager()
 
@@ -544,8 +710,6 @@ def main():
         LOG.error("ETE3 taxonomy database not found at %s", args.db_dir / "taxa.sqlite")
         LOG.error("Run `perseus setup --db-dir %s` first", args.db_dir)
         raise SystemExit(1) 
-    
-    globals_mod.NCBI = get_ncbi(args.db_dir)  # Initialize NCBI in main process for single-threaded mode
 
     # Run extraction
     read_kraken_file(

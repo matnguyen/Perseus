@@ -421,6 +421,47 @@ def process_chunk_iter(
     if view.empty:
         return
 
+    # ========================================================
+    # Reuse normalization information prepared by extract.
+    # ========================================================
+
+    context_map = (
+        globals._shared_tax_context
+        or {}
+    )
+
+    normalization = context_map.get(
+        "normalization",
+        {},
+    )
+
+    def resolve_taxid(value):
+        """
+        Resolve a taxid using the precomputed normalization
+        map, falling back to the existing normalization API.
+        """
+
+        try:
+
+            tid = int(value)
+
+        except (
+            TypeError,
+            ValueError,
+        ):
+
+            return normalize_taxid(
+                value
+            )
+
+        if tid in normalization:
+
+            return normalization[tid]
+
+        return normalize_taxid(
+            value
+        )
+
     rng = random.Random(seed)
 
     # Built only once on the first chunk handled
@@ -504,7 +545,7 @@ def process_chunk_iter(
                 )
 
         try:
-            true_tax = normalize_taxid(
+            true_tax = resolve_taxid(
                 true_tax_raw
             )
         except Exception:
@@ -579,7 +620,7 @@ def process_chunk_iter(
         if keep_taxonomy:
 
             try:
-                keep = normalize_taxid(
+                keep = resolve_taxid(
                     row.Taxonomy
                 )
 
@@ -717,7 +758,7 @@ def process_chunk_iter(
 
         for pred_tax in candidates:
 
-            pred_tax = normalize_taxid(
+            pred_tax = resolve_taxid(
                 pred_tax
             )
 
