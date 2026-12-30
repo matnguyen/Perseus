@@ -40,7 +40,7 @@ from perseus.utils.io_utils import (
     prefetch,
 )
 
-from perseus.features.packed_batching import BatchEncoder, configure
+from perseus.features.batching import configure
 
 logger = logging.getLogger(__name__)
 
@@ -479,7 +479,7 @@ def process_chunk_iter(
     # Initialize optional cross-sequence batching.
     # ========================================================
 
-    packed = configure(taxonomy_lookup, numpy_bins, normalization)
+    packed = configure(taxonomy_lookup, numpy_bins, normalization, context_map.get("config"))
 
     if mess_true_file:
         try:
@@ -899,7 +899,7 @@ def process_chunk_iter(
 
     if packed is not None:
         yield from packed.flush()
-        if isinstance(packed, BatchEncoder):
+        if packed.diagnostics:
             packed.report()
 
 
