@@ -1,3 +1,4 @@
+from perseus.features import taxonomy as tax_module
 from unittest.mock import patch
 
 import numpy as np
@@ -90,7 +91,7 @@ def test_taxonomy_reused_only_within_one_sequence(monkeypatch):
     )
 
     with patch.object(
-        f,
+        tax_module,
         "_get_taxonomy_arrays",
         wraps=f._get_taxonomy_arrays,
     ) as calls:

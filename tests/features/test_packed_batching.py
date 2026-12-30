@@ -1,3 +1,4 @@
+from perseus.features import taxonomy as tax_module
 import os
 from unittest.mock import patch
 
@@ -30,7 +31,7 @@ def test_raw_and_split():
               for r in lut.ancestor_table]
     bins = [{99: 7, 10: 3}, {99: 1}]
     # Alias shares ancestry with 10 but must not count as a leaf hit for 10.
-    with patch.object(f, "_cached_taxid_metadata", return_value=(tuple(truth), 6)), \
+    with patch.object(tax_module, "_cached_taxid_metadata", return_value=(tuple(truth), 6)), \
             patch.dict(os.environ, PERSEUS_PACKED_BACKEND="numpy"):
         enc = BatchEncoder(lut, True, 128, 7, {99: 10}, "expanded")
         rows = []
