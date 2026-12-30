@@ -594,27 +594,27 @@ class PackedEncoder:
         self.pair_limit = pair_limit
 
         mode = os.environ.get(
-            "PERSEUS_PACKED_BACKEND",
-            "numpy",
-        )
+            "PERSEUS_PACKED_BACKEND", "numpy"
+        ).strip().lower()
 
-        if mode not in (
-            "numpy",
-            "native",
-        ):
+        if mode == "cuda":
+            from .packed_cuda import CudaEvaluator
 
+            self.evaluate = CudaEvaluator(lookup)
+
+        elif mode == "native":
+            self.evaluate = evaluate_native
+
+        elif mode == "numpy":
+            self.evaluate = evaluate
+
+        else:
             raise ValueError(
-                "PERSEUS_PACKED_BACKEND must be numpy or native"
+                f"Unknown PERSEUS_PACKED_BACKEND={mode!r}. "
+                "Expected numpy, native, or cuda."
             )
 
-        self.evaluate = (
-            evaluate_native
-            if mode == "native"
-            else evaluate
-        )
-
         self.pending = []
-
         self.pairs = 0
 
     # ========================================================
