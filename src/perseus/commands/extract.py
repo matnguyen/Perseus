@@ -29,6 +29,7 @@ import argparse as ap
 import multiprocessing as mp
 
 from pathlib import Path
+from itertools import chain, islice
 
 import pandas as pd
 from alive_progress import alive_bar
@@ -55,7 +56,7 @@ from perseus.features.init import (
 
 from perseus.features.tax_precompute import (
     init_taxonomy_map_worker,
-    fetch_feature_maps,
+    fetch_feature_maps_batch,
 )
 
 from perseus.features.processing import (
@@ -193,42 +194,73 @@ def read_kraken_file(
     # Kept only for compatibility with existing init_worker.
     descendant_map = {}
 
-    if nprocs <= 1:
+    # ========================================================
+    # Group taxids into batches for bulk database retrieval.
+    #
+    # all_taxids is a set, so consume it using an iterator
+    # instead of constructing a second full collection.
+    # ========================================================
 
-        globals_mod.NCBI = get_ncbi(
-            db_path
-        )
+    source = iter(all_taxids)
 
-        iterator = map(
-            fetch_feature_maps,
-            all_taxids,
-        )
+    batches = iter(
+        lambda: list(
+            islice(
+                source,
+                512,
+            )
+        ),
+        [],
+    )
+
+    # ========================================================
+    # Store records returned from single-process or
+    # multiprocessing taxonomy retrieval.
+    # ========================================================
+
+    def store_records(
+        results,
+        bar=None,
+    ):
 
         for (
             tid,
             lineage,
             canonicals,
             rank_idx,
-        ) in iterator:
+        ) in chain.from_iterable(results):
 
-            lineage_map[tid] = (
-                lineage
-            )
+            lineage_map[tid] = lineage
 
-            canonical_map[tid] = (
-                canonicals
-            )
+            canonical_map[tid] = canonicals
 
-            rank_idx_map[tid] = (
-                rank_idx
+            rank_idx_map[tid] = rank_idx
+
+            if bar is not None:
+                bar()
+
+    # ========================================================
+    # Single-process taxonomy precomputation.
+    # ========================================================
+
+    if nprocs <= 1:
+
+        globals_mod.NCBI = get_ncbi(
+            db_path
+        )
+
+        store_records(
+            map(
+                fetch_feature_maps_batch,
+                batches,
             )
+        )
+
+    # ========================================================
+    # Multiprocessing taxonomy precomputation.
+    # ========================================================
 
     else:
-
-        # Taxonomy operations vary in cost.
-        # 128 gives much better load balancing than using
-        # rows_per_chunk (which may be ~20,000).
-        map_chunksize = 128
 
         with mp.Pool(
             processes=nprocs,
@@ -236,10 +268,10 @@ def read_kraken_file(
             initargs=(db_path,),
         ) as pool:
 
-            iterator = pool.imap_unordered(
-                fetch_feature_maps,
-                all_taxids,
-                chunksize=map_chunksize,
+            results = pool.imap_unordered(
+                fetch_feature_maps_batch,
+                batches,
+                chunksize=1,
             )
 
             with alive_bar(
@@ -247,18 +279,10 @@ def read_kraken_file(
                 title="Precomputing taxonomy",
             ) as bar:
 
-                for (
-                    tid,
-                    lineage,
-                    canonicals,
-                    rank_idx,
-                ) in iterator:
-
-                    lineage_map[tid] = lineage
-                    canonical_map[tid] = canonicals
-                    rank_idx_map[tid] = rank_idx
-
-                    bar()
+                store_records(
+                    results,
+                    bar,
+                )
 
     # ========================================================
     # Validate taxonomy compatibility
