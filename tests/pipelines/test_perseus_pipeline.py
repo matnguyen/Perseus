@@ -14,6 +14,34 @@ def run_cmd(cmd):
     )
     return res
 
+
+def assert_shard_matches(observed_path, expected_path):
+    observed = torch.load(observed_path, map_location="cpu")
+    expected = torch.load(expected_path, map_location="cpu")
+
+    assert observed.keys() == expected.keys(), "Shard keys differ"
+
+    for key, reference in expected.items():
+        actual = observed[key]
+
+        if isinstance(reference, torch.Tensor):
+            torch.testing.assert_close(
+                actual,
+                reference,
+                rtol=0,
+                atol=0,
+                equal_nan=True,
+                msg=lambda msg: f"Tensor mismatch for {key}: {msg}",
+            )
+        else:
+            assert type(actual) is type(reference), (
+                f"Type mismatch for {key}"
+            )
+            assert actual == reference, (
+                f"Metadata mismatch for {key}"
+            )
+
+
 @pytest.mark.pipeline
 def test_extract_then_filter_end_to_end_auto(tmp_path):
     repo_root = Path(__file__).resolve().parents[2]
@@ -65,21 +93,7 @@ def test_extract_then_filter_end_to_end_auto(tmp_path):
 
     assert len(shard_files) == 1, f"Expected 1 shard file, found {len(shard_files)}"
 
-    expected_data = torch.load(expected_shard, map_location="cpu")
-    observed_data = torch.load(shard_files[0], map_location="cpu")
-
-    # Compare structure
-    assert expected_data.keys() == observed_data.keys(), "Shard keys differ"
-    
-    for key in expected_data:
-        e = expected_data[key]
-        o = observed_data[key]
-
-        if isinstance(e, torch.Tensor):
-            assert e.shape == o.shape, f"Shape mismatch for {key}: {e.shape} != {o.shape}"
-            assert e.dtype == o.dtype, f"Dtype mismatch for {key}: {e.dtype} != {o.dtype}"
-        else:
-            assert type(e) == type(o), f"Type mismatch for {key}"
+    assert_shard_matches(shard_files[0], expected_shard)
 
     # Run filter
     filter_cmd = [
@@ -164,21 +178,7 @@ def test_extract_then_filter_end_to_end_multithreaded(tmp_path):
 
     assert len(shard_files) == 1, f"Expected 1 shard file, found {len(shard_files)}"
 
-    expected_data = torch.load(expected_shard, map_location="cpu")
-    observed_data = torch.load(shard_files[0], map_location="cpu")
-
-    # Compare structure
-    assert expected_data.keys() == observed_data.keys(), "Shard keys differ"
-    
-    for key in expected_data:
-        e = expected_data[key]
-        o = observed_data[key]
-
-        if isinstance(e, torch.Tensor):
-            assert e.shape == o.shape, f"Shape mismatch for {key}: {e.shape} != {o.shape}"
-            assert e.dtype == o.dtype, f"Dtype mismatch for {key}: {e.dtype} != {o.dtype}"
-        else:
-            assert type(e) == type(o), f"Type mismatch for {key}"
+    assert_shard_matches(shard_files[0], expected_shard)
 
     # Run filter
     filter_cmd = [
@@ -263,21 +263,7 @@ def test_extract_then_filter_end_to_end_single_threaded(tmp_path):
 
     assert len(shard_files) == 1, f"Expected 1 shard file, found {len(shard_files)}"
 
-    expected_data = torch.load(expected_shard, map_location="cpu")
-    observed_data = torch.load(shard_files[0], map_location="cpu")
-
-    # Compare structure
-    assert expected_data.keys() == observed_data.keys(), "Shard keys differ"
-    
-    for key in expected_data:
-        e = expected_data[key]
-        o = observed_data[key]
-
-        if isinstance(e, torch.Tensor):
-            assert e.shape == o.shape, f"Shape mismatch for {key}: {e.shape} != {o.shape}"
-            assert e.dtype == o.dtype, f"Dtype mismatch for {key}: {e.dtype} != {o.dtype}"
-        else:
-            assert type(e) == type(o), f"Type mismatch for {key}"
+    assert_shard_matches(shard_files[0], expected_shard)
 
     # Run filter
     filter_cmd = [
