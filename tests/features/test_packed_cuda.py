@@ -1,11 +1,12 @@
 """Regression tests for packed CUDA feature extraction."""
 
-from types import SimpleNamespace
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from perseus.features.batching import PackedEncoder
+from perseus.features.taxonomy import TaxonomyLookup
 from perseus.features.backends.numpy_backend import evaluate
 from perseus.features.backends.packed import pack
 from perseus.features.backends.cuda_backend import (
@@ -48,7 +49,7 @@ def packed_batches():
 
     ancestors[0] = -1
 
-    lookup = SimpleNamespace(
+    lookup = TaxonomyLookup(
         canonical_ranks=tuple(range(7)),
         taxids=ids,
         ancestor_table=ancestors,
@@ -592,9 +593,7 @@ def test_cuda_rejects_changed_taxonomy(
         lookup
     )
 
-    other_lookup = SimpleNamespace(
-        **vars(lookup)
-    )
+    other_lookup = replace(lookup)
 
     with pytest.raises(
         ValueError,
