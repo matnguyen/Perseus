@@ -5,13 +5,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from perseus.features.packed import (
-    PackedEncoder,
-    evaluate,
-    pack,
-)
-
-from perseus.features.packed_cuda import (
+from perseus.features.batching import PackedEncoder
+from perseus.features.backends.numpy_backend import evaluate
+from perseus.features.backends.packed import pack
+from perseus.features.backends.cuda_backend import (
     CudaEvaluator,
     _inputs,
     _layout,

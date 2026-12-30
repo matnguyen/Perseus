@@ -6,7 +6,7 @@ import torch
 
 from perseus.features import features as f
 from perseus.features import processing as p
-from perseus.features.packed import PackedEncoder
+from perseus.features.batching import PackedEncoder
 from perseus.utils import io_utils as io
 
 

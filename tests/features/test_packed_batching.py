@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 
 from perseus.features import features as f
-from perseus.features.packed_batching import BatchEncoder
+from perseus.features.batching import PackedEncoder
 
 
 def drain(it, rows):
@@ -33,7 +33,7 @@ def test_raw_and_split():
     # Alias shares ancestry with 10 but must not count as a leaf hit for 10.
     with patch.object(tax_module, "_cached_taxid_metadata", return_value=(tuple(truth), 6)), \
             patch.dict(os.environ, PERSEUS_PACKED_BACKEND="numpy"):
-        enc = BatchEncoder(lut, True, 128, 7, {99: 10}, "expanded")
+        enc = PackedEncoder(lut, True, 128, 7, {99: 10}, "expanded")
         rows = []
         assert drain(enc.submit("a", 10, bins, tids, inputs, truth), rows)
         rows.extend(enc.flush())
@@ -53,7 +53,7 @@ def test_raw_and_split():
 
 def test_rejection_order():
     with patch.dict(os.environ, PERSEUS_PACKED_BACKEND="numpy"):
-        enc = BatchEncoder(fixture(), False, 2, 3, {}, "audit")
+        enc = PackedEncoder(fixture(), False, 2, 3, {}, "audit")
         rows = []
         def submit(name, bins):
             return drain(enc.submit(name, 10, bins, [10], [([10], {})], [None]*7), rows)
