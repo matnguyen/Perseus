@@ -4,20 +4,16 @@ Packed cross-sequence feature extraction.
 Supports NumPy and native C++ CPU backends.
 """
 
-
 from dataclasses import dataclass
 from itertools import accumulate, chain
 
 import numpy as np
 
-
-# ============================================================
 # Packed batch representation
-# ============================================================
+
 
 @dataclass(slots=True)
 class PackedBatch:
-
     # Sequence -> spatial bin offsets
     seq_bins: np.ndarray
 
@@ -43,9 +39,8 @@ class PackedBatch:
     truth: np.ndarray
 
 
-# ============================================================
 # Offset construction
-# ============================================================
+
 
 def _ptr(lengths):
     """
@@ -61,9 +56,8 @@ def _ptr(lengths):
     )
 
 
-# ============================================================
 # Pack multiple sequences into contiguous numerical arrays
-# ============================================================
+
 
 def pack(records):
     """
@@ -81,62 +75,30 @@ def pack(records):
     """
 
     return PackedBatch(
-
-        seq_bins=_ptr(
-            len(r[2])
-            for r in records
-        ),
-
-        seq_candidates=_ptr(
-            len(r[5])
-            for r in records
-        ),
-
-        bin_ptr=_ptr(
-            n
-            for r in records
-            for n in r[2]
-        ),
-
+        seq_bins=_ptr(len(r[2]) for r in records),
+        seq_candidates=_ptr(len(r[5]) for r in records),
+        bin_ptr=_ptr(n for r in records for n in r[2]),
         observed=np.fromiter(
-            chain.from_iterable(
-                r[3] for r in records
-            ),
+            chain.from_iterable(r[3] for r in records),
             dtype=np.int64,
         ),
-
         counts=np.fromiter(
-            chain.from_iterable(
-                r[4] for r in records
-            ),
+            chain.from_iterable(r[4] for r in records),
             dtype=np.float32,
         ),
-
         candidates=np.fromiter(
-            chain.from_iterable(
-                r[5] for r in records
-            ),
+            chain.from_iterable(r[5] for r in records),
             dtype=np.int64,
         ),
-
         leaves=np.fromiter(
-            chain.from_iterable(
-                r[6] for r in records
-            ),
+            chain.from_iterable(r[6] for r in records),
             dtype=np.int64,
         ),
-
         truth=np.asarray(
-            [
-                r[7]
-                for r in records
-            ],
+            [r[7] for r in records],
             dtype=np.int64,
         ),
     )
 
 
-# ============================================================
 # Expand variable-length ranges for NumPy computation
-# ============================================================
-

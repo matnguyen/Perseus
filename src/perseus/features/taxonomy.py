@@ -1,10 +1,9 @@
 import logging
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Iterable, Sequence
 
 import numpy as np
-import torch
 
 import perseus.utils.globals as globals
 from perseus.utils.tax_utils import (
@@ -15,25 +14,20 @@ from perseus.utils.tax_utils import (
 
 logger = logging.getLogger(__name__)
 from .encoding import _to_unique_taxids
+
+
 @lru_cache(maxsize=128)
 def _cached_rank_helpers(
     canonical_ranks_key: tuple,
 ):
-    rank_index = {
-        rank: i
-        for i, rank in enumerate(
-            canonical_ranks_key
-        )
-    }
+    rank_index = {rank: i for i, rank in enumerate(canonical_ranks_key)}
 
     rank_arange = np.arange(
         len(canonical_ranks_key),
         dtype=np.int8,
     )
 
-    canonical_set = frozenset(
-        canonical_ranks_key
-    )
+    canonical_set = frozenset(canonical_ranks_key)
 
     return (
         rank_index,
@@ -59,15 +53,10 @@ def _cached_taxid_metadata(
     so no ETE query occurs in the extraction hot path.
     """
 
-    rank_index, _, _ = _cached_rank_helpers(
-        canonical_ranks_key
-    )
+    rank_index, _, _ = _cached_rank_helpers(canonical_ranks_key)
 
     canonical_map = (
-        globals._shared_canonical_map
-        if globals._shared_canonical_map
-        is not None
-        else {}
+        globals._shared_canonical_map if globals._shared_canonical_map is not None else {}
     )
 
     ancs = canonical_map.get(tid)
@@ -80,12 +69,7 @@ def _cached_taxid_metadata(
         )
 
     ancestor_row = tuple(
-        (
-            int(ancs[rank])
-            if ancs.get(rank) is not None
-            else -1
-        )
-        for rank in canonical_ranks_key
+        (int(ancs[rank]) if ancs.get(rank) is not None else -1) for rank in canonical_ranks_key
     )
 
     # Prefer rank precomputed by the driver.
@@ -95,22 +79,13 @@ def _cached_taxid_metadata(
         None,
     )
 
-    if (
-        rank_idx_map is not None
-        and tid in rank_idx_map
-    ):
-        rank_idx = int(
-            rank_idx_map[tid]
-        )
+    if rank_idx_map is not None and tid in rank_idx_map:
+        rank_idx = int(rank_idx_map[tid])
 
     else:
-        raw_rank = get_taxid_rank_raw(
-            tid
-        )
+        raw_rank = get_taxid_rank_raw(tid)
 
-        canonical_rank = canonicalize_rank(
-            raw_rank
-        )
+        canonical_rank = canonicalize_rank(raw_rank)
 
         rank_idx = rank_index.get(
             canonical_rank,
@@ -122,7 +97,6 @@ def _cached_taxid_metadata(
 
 @dataclass(slots=True)
 class TaxonomyLookup:
-
     canonical_ranks: tuple
 
     taxids: np.ndarray
@@ -140,12 +114,7 @@ class TaxonomyLookup:
 
     def __post_init__(self):
 
-        self.row_by_taxid = {
-            tid: i
-            for i, tid in enumerate(
-                self.taxids.tolist()
-            )
-        }
+        self.row_by_taxid = {tid: i for i, tid in enumerate(self.taxids.tolist())}
 
 
 def candidate_metadata(
@@ -182,87 +151,49 @@ def candidate_metadata(
     """
 
     if len(taxids) != len(candidates):
+        raise ValueError("Candidate and taxid counts differ")
 
-        raise ValueError(
-            "Candidate and taxid counts differ"
-        )
-
-    # ========================================================
     # Vectorized path for candidate-rich sequences.
-    # ========================================================
 
-    if (
-        lookup is not None
-        and len(taxids) >= 8
-        and lookup.canonical_ranks == tuple(ranks)
-    ):
-
+    if lookup is not None and len(taxids) >= 8 and lookup.canonical_ranks == tuple(ranks):
         try:
-
-            positions = [
-                lookup.row_by_taxid[t]
-                for t in taxids
-            ]
+            positions = [lookup.row_by_taxid[t] for t in taxids]
 
         except KeyError:
-
             # Preserve the original behavior for taxa missing
             # from the worker's precomputed lookup.
             pass
 
         else:
-
-            # ------------------------------------------------
             # Gather candidate ancestor rows.
             #
             # Shape: (n_candidates, n_ranks)
-            # ------------------------------------------------
 
-            rows = lookup.ancestor_table[
-                positions
-            ]
+            rows = lookup.ancestor_table[positions]
 
-            # ------------------------------------------------
             # Convert reference ranks to numerical form.
             #
             # Missing ancestors use the existing -1 sentinel.
-            # ------------------------------------------------
 
             expected = np.asarray(
-                [
-                    -1 if t is None else t
-                    for t in truth
-                ],
+                [-1 if t is None else t for t in truth],
                 dtype=np.int64,
             )
 
-            # ------------------------------------------------
             # Construct all rank labels simultaneously.
             #
             # Missing ancestors must never match each other.
-            # ------------------------------------------------
 
-            labels = (
-                (rows != -1)
-                &
-                (rows == expected)
-            ).astype(
-                np.uint8
-            ).tolist()
+            labels = ((rows != -1) & (rows == expected)).astype(np.uint8).tolist()
 
             return rows, labels
 
-    # ========================================================
     # Scalar fallback for small candidate sets and incomplete
     # taxonomy lookups.
-    # ========================================================
 
     labels = [
         [
-            int(
-                t is not None
-                and t == mapping.get(rank)
-            )
+            int(t is not None and t == mapping.get(rank))
             for rank, t in zip(
                 ranks,
                 truth,
@@ -280,21 +211,13 @@ def build_taxonomy_lookup(
     canonical_ranks: Sequence[str],
 ) -> TaxonomyLookup:
 
-    canonical_ranks_key = tuple(
-        canonical_ranks
-    )
+    canonical_ranks_key = tuple(canonical_ranks)
 
-    unique_taxids = _to_unique_taxids(
-        taxids
-    )
+    unique_taxids = _to_unique_taxids(taxids)
 
-    n_taxa = len(
-        unique_taxids
-    )
+    n_taxa = len(unique_taxids)
 
-    n_ranks = len(
-        canonical_ranks_key
-    )
+    n_ranks = len(canonical_ranks_key)
 
     ancestor_table = np.full(
         (n_taxa, n_ranks),
@@ -308,13 +231,9 @@ def build_taxonomy_lookup(
         dtype=np.int8,
     )
 
-    canonical_map_obj_id = id(
-        globals._shared_canonical_map
-    )
+    canonical_map_obj_id = id(globals._shared_canonical_map)
 
-    ncbi_obj_id = id(
-        globals.NCBI
-    )
+    ncbi_obj_id = id(globals.NCBI)
 
     shared_rank_map = getattr(
         globals,
@@ -322,31 +241,20 @@ def build_taxonomy_lookup(
         None,
     )
 
-    rank_map_obj_id = id(
-        shared_rank_map
-    )
+    rank_map_obj_id = id(shared_rank_map)
 
-    for i, tid in enumerate(
-        unique_taxids
-    ):
-
-        ancestor_row, tax_rank_idx = (
-            _cached_taxid_metadata(
-                int(tid),
-                canonical_ranks_key,
-                canonical_map_obj_id,
-                ncbi_obj_id,
-                rank_map_obj_id,
-            )
+    for i, tid in enumerate(unique_taxids):
+        ancestor_row, tax_rank_idx = _cached_taxid_metadata(
+            int(tid),
+            canonical_ranks_key,
+            canonical_map_obj_id,
+            ncbi_obj_id,
+            rank_map_obj_id,
         )
 
-        ancestor_table[i] = (
-            ancestor_row
-        )
+        ancestor_table[i] = ancestor_row
 
-        rank_idx[i] = (
-            tax_rank_idx
-        )
+        rank_idx[i] = tax_rank_idx
 
     return TaxonomyLookup(
         canonical_ranks=canonical_ranks_key,
@@ -356,9 +264,7 @@ def build_taxonomy_lookup(
     )
 
 
-# ============================================================
 # Per-worker lookup
-# ============================================================
 
 _WORKER_TAXONOMY_LOOKUP = None
 _WORKER_TAXONOMY_LOOKUP_KEY = None
@@ -374,10 +280,7 @@ def get_worker_taxonomy_lookup(
     global _WORKER_TAXONOMY_LOOKUP
     global _WORKER_TAXONOMY_LOOKUP_KEY
 
-    canonical_map = (
-        globals._shared_canonical_map
-        or {}
-    )
+    canonical_map = globals._shared_canonical_map or {}
 
     rank_map = getattr(
         globals,
@@ -393,16 +296,10 @@ def get_worker_taxonomy_lookup(
         tuple(canonical_ranks),
     )
 
-    if (
-        _WORKER_TAXONOMY_LOOKUP is None
-        or
-        _WORKER_TAXONOMY_LOOKUP_KEY != key
-    ):
-        _WORKER_TAXONOMY_LOOKUP = (
-            build_taxonomy_lookup(
-                canonical_map.keys(),
-                canonical_ranks,
-            )
+    if _WORKER_TAXONOMY_LOOKUP is None or _WORKER_TAXONOMY_LOOKUP_KEY != key:
+        _WORKER_TAXONOMY_LOOKUP = build_taxonomy_lookup(
+            canonical_map.keys(),
+            canonical_ranks,
         )
 
         _WORKER_TAXONOMY_LOOKUP_KEY = key
@@ -414,9 +311,8 @@ def get_worker_taxonomy_lookup(
     return _WORKER_TAXONOMY_LOOKUP
 
 
-# ============================================================
 # Lookup helpers
-# ============================================================
+
 
 def _find_taxid_indices(
     query_taxids: np.ndarray,
@@ -444,15 +340,7 @@ def _find_taxid_indices(
         len(sorted_taxids) - 1,
     )
 
-    valid = (
-        (idx < len(sorted_taxids))
-        &
-        (
-            sorted_taxids[safe_idx]
-            ==
-            query_taxids
-        )
-    )
+    valid = (idx < len(sorted_taxids)) & (sorted_taxids[safe_idx] == query_taxids)
 
     return idx, valid
 
@@ -463,45 +351,26 @@ def _get_taxonomy_arrays(
     taxonomy_lookup=None,
 ):
     n_taxa = len(taxids)
-    n_ranks = len(
-        canonical_ranks_key
-    )
+    n_ranks = len(canonical_ranks_key)
 
-    # ========================================================
     # Fast path: all observed taxids are present in the
     # precomputed worker taxonomy lookup.
-    # ========================================================
 
-    if (
-        taxonomy_lookup is not None
-        and taxonomy_lookup.canonical_ranks
-        == canonical_ranks_key
-    ):
-
+    if taxonomy_lookup is not None and taxonomy_lookup.canonical_ranks == canonical_ranks_key:
         index = taxonomy_lookup.row_by_taxid
 
         try:
-
-            positions = [
-                index[t]
-                for t in taxids.tolist()
-            ]
+            positions = [index[t] for t in taxids.tolist()]
 
         except KeyError:
-
             # Preserve the existing fallback logic for
             # unexpected or unresolved observed taxids.
             pass
 
         else:
-
             return (
-                taxonomy_lookup.ancestor_table[
-                    positions
-                ],
-                taxonomy_lookup.rank_idx[
-                    positions
-                ],
+                taxonomy_lookup.ancestor_table[positions],
+                taxonomy_lookup.rank_idx[positions],
             )
 
     ancestors = np.full(
@@ -522,14 +391,8 @@ def _get_taxonomy_arrays(
     )
 
     if taxonomy_lookup is not None:
-
-        if (
-            taxonomy_lookup.canonical_ranks
-            != canonical_ranks_key
-        ):
-            raise ValueError(
-                "taxonomy rank mismatch"
-            )
+        if taxonomy_lookup.canonical_ranks != canonical_ranks_key:
+            raise ValueError("taxonomy rank mismatch")
 
         idx, valid = _find_taxid_indices(
             taxids,
@@ -537,37 +400,19 @@ def _get_taxonomy_arrays(
         )
 
         if np.any(valid):
+            ancestors[valid] = taxonomy_lookup.ancestor_table[idx[valid]]
 
-            ancestors[valid] = (
-                taxonomy_lookup
-                .ancestor_table[
-                    idx[valid]
-                ]
-            )
-
-            rank_idx[valid] = (
-                taxonomy_lookup
-                .rank_idx[
-                    idx[valid]
-                ]
-            )
+            rank_idx[valid] = taxonomy_lookup.rank_idx[idx[valid]]
 
             found[valid] = True
 
     # Fallback only for unexpected taxids.
-    missing = np.flatnonzero(
-        ~found
-    )
+    missing = np.flatnonzero(~found)
 
     if missing.size:
+        canonical_map_obj_id = id(globals._shared_canonical_map)
 
-        canonical_map_obj_id = id(
-            globals._shared_canonical_map
-        )
-
-        ncbi_obj_id = id(
-            globals.NCBI
-        )
+        ncbi_obj_id = id(globals.NCBI)
 
         shared_rank_map = getattr(
             globals,
@@ -575,36 +420,26 @@ def _get_taxonomy_arrays(
             None,
         )
 
-        rank_map_obj_id = id(
-            shared_rank_map
-        )
+        rank_map_obj_id = id(shared_rank_map)
 
         for i in missing:
-
-            ancestor_row, own_rank = (
-                _cached_taxid_metadata(
-                    int(taxids[i]),
-                    canonical_ranks_key,
-                    canonical_map_obj_id,
-                    ncbi_obj_id,
-                    rank_map_obj_id,
-                )
+            ancestor_row, own_rank = _cached_taxid_metadata(
+                int(taxids[i]),
+                canonical_ranks_key,
+                canonical_map_obj_id,
+                ncbi_obj_id,
+                rank_map_obj_id,
             )
 
-            ancestors[i] = (
-                ancestor_row
-            )
+            ancestors[i] = ancestor_row
 
-            rank_idx[i] = (
-                own_rank
-            )
+            rank_idx[i] = own_rank
 
     return ancestors, rank_idx
 
 
-# ============================================================
 # Candidate context
-# ============================================================
+
 
 @dataclass(slots=True)
 class SequenceTaxonomy:
@@ -626,20 +461,15 @@ def prepare_sequence_taxonomy(
     _, rank_arange, _ = _cached_rank_helpers(ranks)
 
     if taxids.size:
-
         ancestors, rank_idx = _get_taxonomy_arrays(
             taxids,
             ranks,
             taxonomy_lookup,
         )
 
-        at_rank = (
-            rank_idx[:, None]
-            == rank_arange[None, :]
-        )
+        at_rank = rank_idx[:, None] == rank_arange[None, :]
 
     else:
-
         ancestors = np.empty(
             (0, len(ranks)),
             dtype=np.int64,

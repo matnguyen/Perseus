@@ -1,15 +1,15 @@
 """Optional packed batching policies. Keep the existing evaluator and row writer."""
+
+import json
+import sys
 from collections import Counter
 from dataclasses import replace
-import json
-import os
-import sys
 
 import numpy as np
 
-from .backends.packed import pack
-from .backends.numpy_backend import evaluate
 from .backends.native_backend import evaluate_native
+from .backends.numpy_backend import evaluate
+from .backends.packed import pack
 from .config import resolve_config
 
 
@@ -19,13 +19,15 @@ def _extend(lookup, raw_ids):
     if not missing:
         return lookup
     from .features import _get_taxonomy_arrays
+
     ids = np.asarray(missing, dtype=np.int64)
     ancestors, ranks = _get_taxonomy_arrays(ids, lookup.canonical_ranks, lookup)
     # This private table is used only by the packed encoder. Keep sorted order.
     all_ids = np.concatenate((lookup.taxids, ids))
     order = np.argsort(all_ids)
     return replace(
-        lookup, taxids=all_ids[order],
+        lookup,
+        taxids=all_ids[order],
         ancestor_table=np.concatenate((lookup.ancestor_table, ancestors))[order],
         rank_idx=np.concatenate((lookup.rank_idx, ranks))[order],
     )
@@ -37,12 +39,22 @@ def configure(lookup, numpy_bins, normalization, config=None):
         return None
     if lookup is None:
         raise ValueError("Packed batching requires a taxonomy lookup")
-    return PackedEncoder(lookup,numpy_bins,config.batch_size,config.pair_limit,
-        normalization, config.policy,backend=config.backend,diagnostics=config.diagnostics)
+    return PackedEncoder(
+        lookup,
+        numpy_bins,
+        config.batch_size,
+        config.pair_limit,
+        normalization,
+        config.policy,
+        backend=config.backend,
+        diagnostics=config.diagnostics,
+    )
+
 
 def create_evaluator(mode, lookup):
     if mode == "cuda":
         from .backends.cuda_backend import CudaEvaluator
+
         return CudaEvaluator(lookup)
     if mode == "native":
         return evaluate_native
@@ -50,14 +62,26 @@ def create_evaluator(mode, lookup):
         return evaluate
     raise ValueError(f"Unknown packed backend {mode!r}")
 
+
 class PackedEncoder:
     """Keep output ordered across split records, partial batches and fallback."""
 
     @classmethod
     def configured(cls, lookup, numpy_bins):
-        return configure(lookup,numpy_bins,{})
+        return configure(lookup, numpy_bins, {})
 
-    def __init__(self,lookup,numpy_bins,batch_size,pair_limit=131072,raw_ids=(),policy="legacy",*,backend=None,diagnostics=False):
+    def __init__(
+        self,
+        lookup,
+        numpy_bins,
+        batch_size,
+        pair_limit=131072,
+        raw_ids=(),
+        policy="legacy",
+        *,
+        backend=None,
+        diagnostics=False,
+    ):
         if batch_size < 1 or pair_limit < 1:
             raise ValueError("Batch size and pair limit must be positive")
         if backend is None:
@@ -73,7 +97,7 @@ class PackedEncoder:
         self.original_index = lookup.row_by_taxid
         table = _extend(lookup, raw_ids) if policy == "expanded" else lookup
         self.lookup = table
-        self.evaluate = create_evaluator(backend,table)
+        self.evaluate = create_evaluator(backend, table)
         self.stats = Counter()
         self.extra_rows = len(table.taxids) - len(lookup.taxids)
         self.reason = "end"
@@ -84,7 +108,6 @@ class PackedEncoder:
             self.stats["flush_" + self.reason] += 1
             self.stats["records"] += len(self.pending)
             self.stats["pairs"] += self.pairs
-        
 
         if not self.pending:
             return
@@ -104,36 +127,18 @@ class PackedEncoder:
 
         k = 0
 
-        # ----------------------------------------------------
         # Restore original sequence and candidate ordering.
-        # ----------------------------------------------------
 
         for record in records:
-
             for idx in record[5]:
-
-                matrix = out[
-                    ptr[k]:ptr[k + 1]
-                ]
+                matrix = out[ptr[k] : ptr[k + 1]]
 
                 yield {
                     "seq_id": record[0],
-
                     "true_taxon": record[1],
-
-                    "taxon": int(
-                        self.lookup.taxids[idx]
-                    ),
-
-                    "labels_per_rank": (
-                        labels[k].tolist()
-                    ),
-
-                    "bins": (
-                        matrix.copy()
-                        if self.numpy_bins
-                        else matrix.tolist()
-                    ),
+                    "taxon": int(self.lookup.taxids[idx]),
+                    "labels_per_rank": (labels[k].tolist()),
+                    "bins": (matrix.copy() if self.numpy_bins else matrix.tolist()),
                 }
 
                 k += 1
@@ -191,12 +196,27 @@ class PackedEncoder:
                 self.reason = "size" if len(self.pending) >= self.batch_size else "pairs"
                 yield from self.flush()
                 self.reason = "end"
-            self.pending.append((seq_id, true_tax, sizes, obs, counts,
-                                 candidates[start:stop], leaves[start:stop], labels))
+            self.pending.append(
+                (
+                    seq_id,
+                    true_tax,
+                    sizes,
+                    obs,
+                    counts,
+                    candidates[start:stop],
+                    leaves[start:stop],
+                    labels,
+                )
+            )
             self.pairs += cost
         return True
 
     def report(self):
-        print("PERSEUS_BATCH " + json.dumps(dict(
-            policy=self.policy, extra_rows=self.extra_rows, **self.stats
-        ), sort_keys=True), file=sys.stderr, flush=True)
+        print(
+            "PERSEUS_BATCH "
+            + json.dumps(
+                dict(policy=self.policy, extra_rows=self.extra_rows, **self.stats), sort_keys=True
+            ),
+            file=sys.stderr,
+            flush=True,
+        )

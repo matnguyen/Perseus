@@ -1,5 +1,7 @@
 import re
-TOKEN_RE = re.compile(r'(\d+):(\d+)')
+
+TOKEN_RE = re.compile(r"(\d+):(\d+)")
+
 
 def iter_kmer_tokens(kmers_str):
     """
@@ -37,16 +39,14 @@ def add_to_bins(bin_counts_by_bin, bin_size, taxid, count, cur_pos):
     remaining = int(count)
     while remaining > 0:
         bin_idx = pos // bin_size
-        offset  = pos %  bin_size
-        space   = bin_size - offset
-        take    = remaining if remaining <= space else space
+        offset = pos % bin_size
+        space = bin_size - offset
+        take = remaining if remaining <= space else space
         d = bin_counts_by_bin.get(bin_idx)
         if d is None:
             d = {}
             bin_counts_by_bin[bin_idx] = d
         d[taxid] = d.get(taxid, 0) + take
-        pos      += take
+        pos += take
         remaining -= take
     return pos
-
-

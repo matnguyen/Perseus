@@ -1,4 +1,6 @@
 import numpy as np
+
+
 def _expand(starts, sizes):
     """
     Concatenate variable-length index ranges.
@@ -18,21 +20,16 @@ def _expand(starts, sizes):
         out=ptr[1:],
     )
 
-    indices = (
-        np.arange(ptr[-1])
-        +
-        np.repeat(
-            starts - ptr[:-1],
-            sizes,
-        )
+    indices = np.arange(ptr[-1]) + np.repeat(
+        starts - ptr[:-1],
+        sizes,
     )
 
     return indices, ptr
 
 
-# ============================================================
 # NumPy packed feature extraction
-# ============================================================
+
 
 def evaluate(batch, lookup):
     """
@@ -42,27 +39,21 @@ def evaluate(batch, lookup):
         sequence -> candidate -> spatial bin
     """
 
-    # --------------------------------------------------------
     # Associate each candidate with its sequence.
-    # --------------------------------------------------------
 
     seq = np.repeat(
         np.arange(len(batch.truth)),
         np.diff(batch.seq_candidates),
     )
 
-    # --------------------------------------------------------
     # Expand sequence bin ranges across candidates.
-    # --------------------------------------------------------
 
     bins, out_ptr = _expand(
         batch.seq_bins[seq],
         np.diff(batch.seq_bins)[seq],
     )
 
-    # --------------------------------------------------------
     # Expand nonzero observations across candidate-bin pairs.
-    # --------------------------------------------------------
 
     entries, segments = _expand(
         batch.bin_ptr[bins],
@@ -73,29 +64,15 @@ def evaluate(batch, lookup):
 
     weights = batch.counts[entries]
 
-    # --------------------------------------------------------
     # Retrieve canonical candidate ancestors.
-    # --------------------------------------------------------
 
-    predicted = lookup.ancestor_table[
-        batch.candidates
-    ]
+    predicted = lookup.ancestor_table[batch.candidates]
 
-    # --------------------------------------------------------
     # Compute rank labels.
-    # --------------------------------------------------------
 
-    labels = (
-        (predicted != -1)
-        &
-        (predicted == batch.truth[seq])
-    ).astype(
-        np.uint8
-    )
+    labels = ((predicted != -1) & (predicted == batch.truth[seq])).astype(np.uint8)
 
-    # --------------------------------------------------------
     # Associate each observation with its candidate.
-    # --------------------------------------------------------
 
     owner = np.repeat(
         np.arange(len(seq)),
@@ -111,33 +88,17 @@ def evaluate(batch, lookup):
 
     ids = lookup.taxids[obs]
 
-    # --------------------------------------------------------
     # Compute lineage support.
-    # --------------------------------------------------------
 
-    support = (
-        (target != -1)
-        &
-        (lookup.ancestor_table[obs] == target)
-    )
+    support = (target != -1) & (lookup.ancestor_table[obs] == target)
 
-    # --------------------------------------------------------
     # Compute in-lineage evidence.
-    # --------------------------------------------------------
 
     membership = support & (
-        (ids[:, None] == target)
-        |
-        (
-            lookup.rank_idx[obs, None]
-            ==
-            np.arange(target.shape[1])
-        )
+        (ids[:, None] == target) | (lookup.rank_idx[obs, None] == np.arange(target.shape[1]))
     )
 
-    # --------------------------------------------------------
     # Segmented reductions over candidate-bin observations.
-    # --------------------------------------------------------
 
     starts = segments[:-1]
 
@@ -158,9 +119,7 @@ def evaluate(batch, lookup):
         axis=0,
     )
 
-    # --------------------------------------------------------
     # Construct the feature matrix.
-    # --------------------------------------------------------
 
     output = np.empty(
         (
@@ -173,9 +132,7 @@ def evaluate(batch, lookup):
     # Leaf evidence.
 
     output[:, 0] = np.add.reduceat(
-        weights * (
-            ids == batch.leaves[pairs]
-        ),
+        weights * (ids == batch.leaves[pairs]),
         starts,
     )
 
@@ -185,15 +142,11 @@ def evaluate(batch, lookup):
 
     # Out-of-lineage evidence.
 
-    output[:, 2::3] = (
-        totals[:, None] - supported
-    )
+    output[:, 2::3] = totals[:, None] - supported
 
     # Descendant evidence.
 
-    output[:, 3::3] = (
-        supported - inside
-    )
+    output[:, 3::3] = supported - inside
 
     # Normalize all feature channels.
 
@@ -202,7 +155,4 @@ def evaluate(batch, lookup):
     return output, out_ptr, labels
 
 
-# ============================================================
 # Native CPU kernel loading
-# ============================================================
-

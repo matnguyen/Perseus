@@ -1,7 +1,9 @@
 import ctypes
-import numpy as np
 from functools import lru_cache
-from pathlib import Path
+
+import numpy as np
+
+
 @lru_cache(maxsize=1)
 def _kernel():
     """
@@ -9,31 +11,23 @@ def _kernel():
     per worker process.
     """
 
-    lib = ctypes.CDLL(
-        str(
-            Path(__file__).parent.parent.joinpath(
-                "_packed_cpu.so"
-            )
-        )
-    )
+    from ..build import library
 
+    lib = library("native")
     fn = lib.perseus_packed_cpu
 
     fn.argtypes = [
         ctypes.c_int64,
         ctypes.c_int64,
-    ] + [
-        ctypes.c_void_p
-    ] * 14
+    ] + [ctypes.c_void_p] * 14
 
     fn.restype = None
 
     return fn
 
 
-# ============================================================
 # Native CPU feature extraction
-# ============================================================
+
 
 def evaluate_native(batch, lookup):
     """
@@ -51,9 +45,7 @@ def evaluate_native(batch, lookup):
     m = len(b.candidates)
     t = len(lookup.taxids)
 
-    # --------------------------------------------------------
     # Validate dimensions.
-    # --------------------------------------------------------
 
     if (
         not n
@@ -65,49 +57,28 @@ def evaluate_native(batch, lookup):
         or lookup.ancestor_table.shape != (t, r)
         or lookup.rank_idx.shape != (t,)
     ):
+        raise ValueError("Inconsistent batch dimensions")
 
-        raise ValueError(
-            "Inconsistent batch dimensions"
-        )
-
-    # --------------------------------------------------------
     # Validate packed offsets.
-    # --------------------------------------------------------
 
     for a, count in (
         (b.seq_bins, len(b.bin_ptr) - 1),
         (b.seq_candidates, m),
         (b.bin_ptr, len(b.observed)),
     ):
+        if a[0] != 0 or a[-1] != count or np.any(a[1:] <= a[:-1]):
+            raise ValueError("Invalid offsets")
 
-        if (
-            a[0] != 0
-            or a[-1] != count
-            or np.any(a[1:] <= a[:-1])
-        ):
-
-            raise ValueError(
-                "Invalid offsets"
-            )
-
-    # --------------------------------------------------------
     # Validate taxonomy lookup indices.
-    # --------------------------------------------------------
 
     for a in (
         b.observed,
         b.candidates,
     ):
-
         if a.min() < 0 or a.max() >= t:
+            raise ValueError("Invalid taxonomy index")
 
-            raise ValueError(
-                "Invalid taxonomy index"
-            )
-
-    # --------------------------------------------------------
     # Allocate output arrays.
-    # --------------------------------------------------------
 
     rows = int(
         np.dot(
@@ -134,9 +105,7 @@ def evaluate_native(batch, lookup):
         dtype=np.uint8,
     )
 
-    # --------------------------------------------------------
     # Kernel arguments.
-    # --------------------------------------------------------
 
     arrays = (
         b.seq_bins,
@@ -172,44 +141,25 @@ def evaluate_native(batch, lookup):
         (np.uint8, 2),
     ]
 
-    # --------------------------------------------------------
     # Validate memory layout.
-    # --------------------------------------------------------
 
     for a, (dtype, ndim) in zip(
         arrays,
         specs,
         strict=True,
     ):
+        if a.dtype != dtype or a.ndim != ndim or not a.flags.c_contiguous or not a.flags.aligned:
+            raise ValueError("Unexpected buffer layout")
 
-        if (
-            a.dtype != dtype
-            or a.ndim != ndim
-            or not a.flags.c_contiguous
-            or not a.flags.aligned
-        ):
-
-            raise ValueError(
-                "Unexpected buffer layout"
-            )
-
-    # --------------------------------------------------------
     # Execute native kernel.
-    # --------------------------------------------------------
 
     _kernel()(
         n,
         r,
-        *(
-            a.ctypes.data
-            for a in arrays
-        ),
+        *(a.ctypes.data for a in arrays),
     )
 
     return out, ptr, labels
 
 
-# ============================================================
 # Cross-sequence batch manager
-# ============================================================
-

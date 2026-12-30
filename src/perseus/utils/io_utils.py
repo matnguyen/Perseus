@@ -1,19 +1,15 @@
+import logging
 import os
-import pyarrow as pa
-import pyarrow.parquet as pq
+from queue import Queue
+from threading import Thread
+
 import numpy as np
 import torch
-import logging
-from threading import Thread
-from queue import Queue
 
 import perseus.utils.globals as globals
-from perseus.utils.constants import CANONICAL_RANKS, N_CHANNELS
+from perseus.features.features import _resample_TN_to_T, _torch_dtype
 from perseus.features.init import _next_worker_part_name
-from perseus.features.features import (
-    _torch_dtype,
-    _resample_TN_to_T
-)
+from perseus.utils.constants import CANONICAL_RANKS, N_CHANNELS
 
 logger = logging.getLogger(__name__)
 
@@ -35,19 +31,21 @@ def _write_rows_streaming_shards(rows, max_batch_rows=4096, target_length=1024, 
     T_max = 0
     tl = int(target_length)
     for r in rows:
-        arr = np.asarray(r['bins'], dtype=np.float32)  # [T,C]
+        arr = np.asarray(r["bins"], dtype=np.float32)  # [T,C]
         if arr.ndim != 2 or arr.shape[1] != C:
-            raise ValueError(f"Invalid feature shape {arr.shape} for {r.get('seq_id')!r}, taxon {r.get('taxon')!r}. Expected (n_bins, {C})")
+            raise ValueError(
+                f"Invalid feature shape {arr.shape} for {r.get('seq_id')!r}, taxon {r.get('taxon')!r}. Expected (n_bins, {C})"
+            )
         if tl > 0 and arr.shape[0] != tl:
             arr = _resample_TN_to_T(arr, tl)
         T = arr.shape[0]
         T_max = max(T_max, T)
-        X_list.append(torch.from_numpy(arr.T))   # [C,T]
+        X_list.append(torch.from_numpy(arr.T))  # [C,T]
 
         # labels
         # y_any_list.append(float(r.get('label_any', 0)))
         # y_rank_list.append(float(r.get('label_rank', 0)))
-        lpr = r.get('labels_per_rank', [0]*R)
+        lpr = r.get("labels_per_rank", [0] * R)
 
         if len(lpr) != R:
             tmp = np.zeros(R, dtype=np.uint8)
@@ -57,12 +55,12 @@ def _write_rows_streaming_shards(rows, max_batch_rows=4096, target_length=1024, 
 
         y_per_rank_list.append(lpr)
 
-        id_list.append(str(r.get('seq_id', "")))
-        tax_list.append(int(r.get('taxon', -1)))
-        true_tax_list.append(int(r.get('true_taxon', -1)))  
-        rank_index_list.append(int(r.get('rank_index', -1)))
+        id_list.append(str(r.get("seq_id", "")))
+        tax_list.append(int(r.get("taxon", -1)))
+        true_tax_list.append(int(r.get("true_taxon", -1)))
+        rank_index_list.append(int(r.get("rank_index", -1)))
         len_list.append(T)
-        
+
         if len(X_list) >= max_batch_rows:
             break
 
@@ -95,7 +93,7 @@ def _write_rows_streaming_shards(rows, max_batch_rows=4096, target_length=1024, 
         "labels_per_rank": y_pr,
         "seq_id": id_list,
         "taxon": tax_list,
-        "true_taxon": true_tax_list,  
+        "true_taxon": true_tax_list,
         "rank_index": torch.tensor(rank_index_list, dtype=torch.int8),
     }
     if tl <= 0:
@@ -111,8 +109,7 @@ def _write_rows_streaming_shards(rows, max_batch_rows=4096, target_length=1024, 
     except Exception:
         pass
 
-    return {'rows': len(X_list), 'file': fname}
-
+    return {"rows": len(X_list), "file": fname}
 
 
 def prefetch(iterable, bufsize=32):
@@ -128,10 +125,12 @@ def prefetch(iterable, bufsize=32):
     """
     q = Queue(maxsize=bufsize)
     SENTINEL = object()
+
     def _fill():
         for item in iterable:
             q.put(item)
         q.put(SENTINEL)
+
     Thread(target=_fill, daemon=True).start()
     while True:
         item = q.get()

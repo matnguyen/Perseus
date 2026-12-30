@@ -8,14 +8,11 @@ Imported only when the CUDA backend is explicitly selected.
 """
 
 import ctypes
-from pathlib import Path
 
 import numpy as np
 
-
-# ============================================================
 # Input preparation and validation
-# ============================================================
+
 
 def _inputs(b, n_taxa):
     """
@@ -33,9 +30,7 @@ def _inputs(b, n_taxa):
         or b.counts.shape != b.observed.shape
         or b.seq_candidates.shape != (n + 1,)
     ):
-        raise ValueError(
-            "Inconsistent packed batch shapes"
-        )
+        raise ValueError("Inconsistent packed batch shapes")
 
     # Validate sequence, candidate and observation offsets.
 
@@ -44,7 +39,6 @@ def _inputs(b, n_taxa):
         (b.seq_candidates, m),
         (b.bin_ptr, len(b.observed)),
     ):
-
         if (
             a.ndim != 1
             or a.dtype != np.int64
@@ -53,9 +47,7 @@ def _inputs(b, n_taxa):
             or a[-1] != end
             or np.any(a[1:] <= a[:-1])
         ):
-            raise ValueError(
-                "Invalid packed offsets"
-            )
+            raise ValueError("Invalid packed offsets")
 
     # Validate taxonomy indices.
 
@@ -63,16 +55,8 @@ def _inputs(b, n_taxa):
         b.observed,
         b.candidates,
     ):
-
-        if (
-            a.ndim != 1
-            or a.dtype != np.int64
-            or a.min() < 0
-            or a.max() >= n_taxa
-        ):
-            raise ValueError(
-                "Invalid packed taxonomy indices"
-            )
+        if a.ndim != 1 or a.dtype != np.int64 or a.min() < 0 or a.max() >= n_taxa:
+            raise ValueError("Invalid packed taxonomy indices")
 
     # Associate each candidate with its sequence.
 
@@ -117,9 +101,8 @@ def _inputs(b, n_taxa):
     )
 
 
-# ============================================================
 # Buffer management
-# ============================================================
+
 
 def _capacity(size):
     """
@@ -138,7 +121,6 @@ def _layout(inputs):
     end = 0
 
     for a in inputs:
-
         start = (end + 7) & ~7
 
         offsets.append(start)
@@ -158,12 +140,7 @@ def _stage(dst, offsets, inputs):
         inputs,
         strict=True,
     ):
-
-        dst[start:start + a.nbytes] = (
-            np.ascontiguousarray(a)
-            .reshape(-1)
-            .view(np.uint8)
-        )
+        dst[start : start + a.nbytes] = np.ascontiguousarray(a).reshape(-1).view(np.uint8)
 
 
 def _results(host, ptr):
@@ -177,23 +154,15 @@ def _results(host, ptr):
 
     split = rows * 22 * 4
 
-    features = (
-        host[:split]
-        .view(np.float32)
-        .reshape(rows, 22)
-    )
+    features = host[:split].view(np.float32).reshape(rows, 22)
 
-    labels = (
-        host[split:split + m * 7]
-        .reshape(m, 7)
-    )
+    labels = host[split : split + m * 7].reshape(m, 7)
 
     return features, ptr, labels
 
 
-# ============================================================
 # CUDA feature evaluator
-# ============================================================
+
 
 class CudaEvaluator:
     """
@@ -216,7 +185,6 @@ class CudaEvaluator:
         import torch
 
         if not torch.cuda.is_available():
-
             raise RuntimeError(
                 "CUDA requested but unavailable in this worker. "
                 "Use a GPU allocation and --threads 1."
@@ -233,9 +201,7 @@ class CudaEvaluator:
 
         size = len(lookup.taxids)
 
-        # ----------------------------------------------------
         # Validate taxonomy lookup dimensions.
-        # ----------------------------------------------------
 
         if (
             len(lookup.canonical_ranks) != 7
@@ -243,44 +209,23 @@ class CudaEvaluator:
             or lookup.ancestor_table.shape != (size, 7)
             or lookup.rank_idx.shape != (size,)
         ):
+            raise ValueError("CUDA requires a seven-rank taxonomy lookup")
 
-            raise ValueError(
-                "CUDA requires a seven-rank taxonomy lookup"
-            )
-
-        # ----------------------------------------------------
         # Load compiled CUDA shared library.
-        # ----------------------------------------------------
 
-        library_path = Path(__file__).parent.parent.joinpath(
-            "_packed_cuda.so"
-        )
+        from ..build import library
 
-        if not library_path.is_file():
-
-            raise RuntimeError(
-                f"CUDA backend library not found: {library_path}. "
-                "Compile packed_cuda.cu before selecting CUDA."
-            )
-
-        self.lib = ctypes.CDLL(
-            str(library_path)
-        )
-
+        self.lib = library("cuda")
         self.launch = self.lib.perseus_packed_cuda
 
         self.launch.argtypes = [
             ctypes.c_int64,
             ctypes.c_int64,
-        ] + [
-            ctypes.c_void_p
-        ] * 15
+        ] + [ctypes.c_void_p] * 15
 
         self.launch.restype = ctypes.c_int
 
-        # ----------------------------------------------------
         # Upload persistent taxonomy tables.
-        # ----------------------------------------------------
 
         self.tables = tuple(
             self._upload(
@@ -296,38 +241,23 @@ class CudaEvaluator:
             )
         )
 
-        self._table_ptrs = tuple(
-            t.data_ptr()
-            for t in self.tables
-        )
+        self._table_ptrs = tuple(t.data_ptr() for t in self.tables)
 
-        # ----------------------------------------------------
         # Initialize reusable buffer capacities.
-        # ----------------------------------------------------
 
         self._in_capacity = 0
         self._out_capacity = 0
 
-    # ========================================================
     # Persistent taxonomy uploads
-    # ========================================================
 
     def _upload(self, a):
         """
         Upload a contiguous taxonomy array to the GPU.
         """
 
-        return (
-            self.torch
-            .from_numpy(
-                np.ascontiguousarray(a)
-            )
-            .to(self.device)
-        )
+        return self.torch.from_numpy(np.ascontiguousarray(a)).to(self.device)
 
-    # ========================================================
     # Reusable host and device buffer allocation
-    # ========================================================
 
     def _reserve(
         self,
@@ -341,12 +271,9 @@ class CudaEvaluator:
 
         torch = self.torch
 
-        # ----------------------------------------------------
         # Input buffers.
-        # ----------------------------------------------------
 
         if in_size > self._in_capacity:
-
             size = _capacity(in_size)
 
             self._host_in = torch.empty(
@@ -366,12 +293,9 @@ class CudaEvaluator:
 
             self._in_capacity = size
 
-        # ----------------------------------------------------
         # Output device buffer.
-        # ----------------------------------------------------
 
         if out_size > self._out_capacity:
-
             size = _capacity(out_size)
 
             self._dev_out = torch.empty(
@@ -382,9 +306,7 @@ class CudaEvaluator:
 
             self._out_capacity = size
 
-    # ========================================================
     # Packed CUDA evaluation
-    # ========================================================
 
     def __call__(
         self,
@@ -407,16 +329,11 @@ class CudaEvaluator:
         """
 
         if lookup is not self.lookup:
-
-            raise ValueError(
-                "Taxonomy changed during CUDA evaluation"
-            )
+            raise ValueError("Taxonomy changed during CUDA evaluation")
 
         torch = self.torch
 
-        # ----------------------------------------------------
         # Prepare numerical inputs.
-        # ----------------------------------------------------
 
         inputs = _inputs(
             batch,
@@ -437,14 +354,9 @@ class CudaEvaluator:
         out_size = split + m * 7
 
         with torch.cuda.device(self.device):
+            stream = torch.cuda.current_stream(self.device)
 
-            stream = torch.cuda.current_stream(
-                self.device
-            )
-
-            # ------------------------------------------------
             # Reserve reusable device and pinned input buffers.
-            # ------------------------------------------------
 
             self._reserve(
                 in_size,
@@ -457,12 +369,10 @@ class CudaEvaluator:
                 inputs,
             )
 
-            # ------------------------------------------------
             # Allocate independent pinned output storage.
             #
             # Previously returned NumPy views must remain valid
             # when subsequent batches reuse device buffers.
-            # ------------------------------------------------
 
             host_out = torch.empty(
                 out_size,
@@ -471,33 +381,23 @@ class CudaEvaluator:
                 pin_memory=True,
             )
 
-            # ------------------------------------------------
             # Construct device pointers into packed buffers.
-            # ------------------------------------------------
 
             base = self._dev_in.data_ptr()
 
             out = self._dev_out.data_ptr()
 
-            addresses = tuple(
-                base + offset
-                for offset in offsets
-            )
+            addresses = tuple(base + offset for offset in offsets)
 
             try:
-
-                # --------------------------------------------
                 # Consolidated host-to-device transfer.
-                # --------------------------------------------
 
                 self._dev_in[:in_size].copy_(
                     self._host_in[:in_size],
                     non_blocking=True,
                 )
 
-                # --------------------------------------------
                 # Launch CUDA feature extraction kernel.
-                # --------------------------------------------
 
                 status = self.launch(
                     rows,
@@ -510,15 +410,11 @@ class CudaEvaluator:
                 )
 
                 if status:
-
                     raise RuntimeError(
-                        "perseus_packed_cuda launch failed "
-                        f"with CUDA error {status}"
+                        f"perseus_packed_cuda launch failed with CUDA error {status}"
                     )
 
-                # --------------------------------------------
                 # Consolidated device-to-host transfer.
-                # --------------------------------------------
 
                 host_out.copy_(
                     self._dev_out[:out_size],
@@ -526,7 +422,6 @@ class CudaEvaluator:
                 )
 
             finally:
-
                 # Complete queued operations before the CPU
                 # consumes results or buffers are reused.
 
