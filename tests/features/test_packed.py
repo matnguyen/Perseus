@@ -1,3 +1,5 @@
+import os
+import pytest
 import numpy as np
 import pandas as pd
 import torch
@@ -428,3 +430,30 @@ def test_cross_sequence_batch(monkeypatch):
     assert rows
 
     assert sizes == [6]
+
+@pytest.mark.parametrize("backend", ["numpy", "native", "cuda"])
+def test_expanded_execution(monkeypatch, backend):
+    from perseus.features import batching
+
+    if backend != "numpy" and os.getenv("PERSEUS_TEST_" + backend.upper()) != "1":
+        pytest.skip("Enable after building the requested extension")
+    fixture(monkeypatch)
+    expected = list(p.process_chunk_iter(sample(), bin_size=10))
+    called = []
+    factory = batching.create_evaluator
+
+    def observe(mode, lookup):
+        evaluate = factory(mode, lookup)
+
+        def run(*args, **kwargs):
+            called.append(mode)
+            return evaluate(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(batching, "create_evaluator", observe)
+    monkeypatch.setenv("PERSEUS_PACKED_BACKEND", backend)
+    monkeypatch.setenv("PERSEUS_BATCH_POLICY", "expanded")
+    actual = list(p.process_chunk_iter(sample(), bin_size=10))
+    assert expected and actual == expected
+    assert set(called) == {backend}
