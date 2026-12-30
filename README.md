@@ -14,21 +14,29 @@ Perseus is built on a multi-headed 1D convolutional neural network that operates
 
 ## Table of Contents
 
-- [Installation](#installation)
-  - [Conda installation](#conda-installation-recommended)
-  - [pip installation](#pip-installation)
-  - [Containers (Docker/Apptainer/Singularity)](#containers-dockerapptainersingularity)
-  - [Galaxy](#galaxy)
-- [Getting started](#getting-started)
-  - [Setup taxonomy database](#setup-taxonomy-database)
-  - [Feature extraction](#feature-extraction)
-  - [Filtering](#filtering)
-- [Testing Data](#testing-data)
-- [Testing the Installation](#testing-the-installation)
-- [Citing Perseus](#citing-perseus)
-- [Data Generation Scripts](#data-generation-scripts)
-- [Support](#support)
-- [License](#license)
+- [**Perseus**: refining Kraken2 taxonomic classifications of long reads and contigs](#perseus-refining-kraken2-taxonomic-classifications-of-long-reads-and-contigs)
+  - [Table of Contents](#table-of-contents)
+  - [Installation](#installation)
+    - [Conda installation (recommended)](#conda-installation-recommended)
+    - [pip installation](#pip-installation)
+    - [Containers (Docker/Apptainer/Singularity)](#containers-dockerapptainersingularity)
+      - [Docker](#docker)
+      - [Singularity/Apptainer](#singularityapptainer)
+    - [Galaxy](#galaxy)
+  - [Getting started](#getting-started)
+    - [Input format](#input-format)
+    - [Setup taxonomy database](#setup-taxonomy-database)
+    - [Feature extraction](#feature-extraction)
+    - [Filtering](#filtering)
+  - [Testing Data](#testing-data)
+  - [Testing the Installation](#testing-the-installation)
+    - [Quick Example](#quick-example)
+    - [Running the Full Test Suite (optional)](#running-the-full-test-suite-optional)
+  - [Citing Perseus](#citing-perseus)
+  - [Data Generation Scripts](#data-generation-scripts)
+  - [Support](#support)
+  - [License](#license)
+  - [Accelerated feature extraction](#accelerated-feature-extraction)
 
 ## Installation
 
@@ -287,3 +295,7 @@ For bug reports, feature requests, or questions, please open an
 ## License
 
 Perseus is released under the [MIT License](LICENSE).
+
+## Accelerated feature extraction
+
+See [backend installation, usage and validation](docs/accelerated-extraction.md).
