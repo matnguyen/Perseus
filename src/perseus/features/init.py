@@ -1,11 +1,10 @@
 import os
 import shutil
 import tempfile
-import atexit
-from ete3 import NCBITaxa
 
 import perseus.utils.globals as globals_mod
 from perseus.utils.tax_utils import get_ncbi
+
 
 def effective_nprocs():
     """
@@ -14,9 +13,9 @@ def effective_nprocs():
     Returns:
         int: Number of CPU cores
     """
-    if 'SLURM_CPUS_PER_TASK' in os.environ:
+    if "SLURM_CPUS_PER_TASK" in os.environ:
         try:
-            return max(1, int(os.environ['SLURM_CPUS_PER_TASK']))
+            return max(1, int(os.environ["SLURM_CPUS_PER_TASK"]))
         except Exception:
             pass
     try:
@@ -25,27 +24,49 @@ def effective_nprocs():
         return max(1, os.cpu_count() or 1)
 
 
+def reset_taxonomy_caches():
+    from perseus.utils import tax_utils as tax
+
+    from .features import clear_feature_caches
+    from .processing import _cached_true_rank_tuple
+
+    clear_feature_caches()
+    _cached_true_rank_tuple.cache_clear()
+    for fn in (
+        tax.normalize_taxid,
+        tax.get_taxid_rank_raw,
+        tax.get_lineage_path,
+        tax.cached_get_rank,
+        tax.get_taxid_to_rank,
+        tax.get_descendants,
+    ):
+        if hasattr(fn, "cache_clear"):
+            fn.cache_clear()
+
+
+def close_database():
+    conn = getattr(globals_mod.NCBI, "db", None)
+    if conn is not None:
+        conn.close()
+    globals_mod.NCBI = None
+
+
 def cleanup_ete3_tmpdir():
-    """
-    Cleanup the temporary ete3 DB directory if it exists
-    """
     tmpdir = getattr(globals_mod, "_ete3_tmpdir", None)
-    print(f"[CLEANUP] Worker PID {os.getpid()} cleaning up temp dir: {tmpdir}")
-    if tmpdir and os.path.exists(tmpdir):
-        shutil.rmtree(tmpdir)
-        print(f"[CLEANUP] Deleted temp dir: {tmpdir}")
-    else:
-        print(f"[CLEANUP] Temp dir not found or already deleted: {tmpdir}")
+    if tmpdir:
+        close_database()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        globals_mod._ete3_tmpdir = None
 
 
-def _init_ncbi_private_db(db_path: str):
+def _init_ncbi_private_db(db_path: str, root=None):
     """Load a private ETE3 SQLite copy for this worker."""
     source = os.path.join(db_path, "taxa.sqlite")
 
     if not os.path.isfile(source):
         raise FileNotFoundError(source)
 
-    tmpdir = tempfile.mkdtemp(prefix="perseus_ete3db_")
+    tmpdir = tempfile.mkdtemp(dir=root, prefix="perseus_ete3db_")
     destination = os.path.join(tmpdir, "taxa.sqlite")
 
     try:
@@ -55,6 +76,7 @@ def _init_ncbi_private_db(db_path: str):
         shutil.rmtree(tmpdir, ignore_errors=True)
         raise
 
+    reset_taxonomy_caches()
     globals_mod._ete3_tmpdir = tmpdir
     globals_mod.NCBI = taxonomy
 
@@ -91,42 +113,41 @@ def init_feature_worker(
 
     import perseus.utils.globals as globals
 
-    globals._shared_rank_idx_map = (
-        rank_idx_map
-    )
+    globals._shared_rank_idx_map = rank_idx_map
+
 
 def init_worker(
-    tc, 
-    lineage_map, 
-    descendant_map, 
-    canonical_map, 
+    tc,
+    lineage_map,
+    descendant_map,
+    canonical_map,
     out_dir,
     db_path,
-    shard_size=4096, 
+    shard_size=4096,
     target_length=1024,
     to_dtype="float32",
-    manifest_paths=None, 
-    mess_true_file=None, 
+    manifest_paths=None,
+    mess_true_file=None,
     mess_input_file=None,
 ):
     """
     Init for the feature-extraction pool: set globals + private NCBI DB copy
     """
-    globals_mod._shared_tax_context    = tc
-    globals_mod._shared_lineage_map    = lineage_map
+    globals_mod._shared_tax_context = tc
+    globals_mod._shared_rank_idx_map = None
+    globals_mod._shared_lineage_map = lineage_map
     globals_mod._shared_descendant_map = descendant_map
-    globals_mod._shared_canonical_map  = canonical_map
-    globals_mod._shared_out_dir        = out_dir
+    globals_mod._shared_canonical_map = canonical_map
+    globals_mod._shared_out_dir = out_dir
 
-    globals_mod._shared_shard_size     = int(shard_size)
-    globals_mod._shared_target_length  = int(target_length)
-    globals_mod._shared_to_dtype       = str(to_dtype)
+    globals_mod._shared_shard_size = int(shard_size)
+    globals_mod._shared_target_length = int(target_length)
+    globals_mod._shared_to_dtype = str(to_dtype)
     globals_mod._shared_manifest_paths = manifest_paths  # Manager.list shared across workers
     globals_mod._shared_mess_true_file = mess_true_file
     globals_mod._shared_mess_input_file = mess_input_file
 
-    _init_ncbi_private_db(db_path)
-    atexit.register(cleanup_ete3_tmpdir)
+    _init_ncbi_private_db(db_path, (tc or {}).get("scratch_root"))
 
 
 def _next_worker_part_name(ext="parquet"):

@@ -7,6 +7,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
@@ -24,15 +27,16 @@ jobs:
           cache: "pip"
 
       - run: python -m pip install --upgrade pip
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e .
       - run: pip install pytest pytest-cov
 
       - name: Run tests
         run: |
           if [ "${{ matrix.python-version }}" = "3.12" ]; then
-            pytest -m "not pipeline" --cov=perseus --cov-report=xml --cov-report=term
+            python -m pytest -m "not pipeline and not cuda and not native" --cov=perseus --cov-report=xml --cov-report=term
           else
-            pytest -m "not pipeline"
+            python -m pytest -m "not pipeline and not cuda and not native"
           fi
 
       - name: Upload coverage to Codecov
@@ -43,11 +47,6 @@ jobs:
 
   pipeline-tests:
     runs-on: ubuntu-latest
-    if: |
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'pull_request' && github.base_ref == 'main')
-
     steps:
       - uses: actions/checkout@v4
 
@@ -57,6 +56,23 @@ jobs:
           cache: "pip"
 
       - run: python -m pip install --upgrade pip
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e .
       - run: pip install pytest
-      - run: pytest -m "pipeline"
+      - run: python -m pytest -m "pipeline and not cuda and not native"
+
+  installed-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build pytest
+      - run: python -m build
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install dist/*.whl
+      - run: perseus build --backend native
+      - run: python -m pytest tests/features tests/pipelines -m "native" -v
+        env:
+          PERSEUS_TEST_NATIVE: "1"

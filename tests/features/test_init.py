@@ -128,22 +128,35 @@ def test_init_ncbi_private_db_copies_sqlite_and_sets_globals(monkeypatch, tmp_pa
     assert globals_mod.NCBI is fake_ncbi
 
 
-def test_init_worker_sets_globals_and_registers_cleanup(monkeypatch, tmp_path):
+def test_init_worker_sets_globals_and_initializes_private_db(
+    monkeypatch,
+    tmp_path,
+):
     m = importlib.import_module(MODULE)
     globals_mod = importlib.import_module(GLOBALS_MODULE)
 
-    calls = {"db_path": None, "registered": None}
+    calls = {
+        "db_path": None,
+        "root": None,
+    }
 
-    def fake_init_ncbi_private_db(db_path):
+    def fake_init_ncbi_private_db(db_path, root=None):
         calls["db_path"] = db_path
+        calls["root"] = root
 
-    def fake_register(fn):
-        calls["registered"] = fn
+    monkeypatch.setattr(
+        m,
+        "_init_ncbi_private_db",
+        fake_init_ncbi_private_db,
+    )
 
-    monkeypatch.setattr(m, "_init_ncbi_private_db", fake_init_ncbi_private_db)
-    monkeypatch.setattr(m.atexit, "register", fake_register)
+    scratch_root = str(tmp_path / "scratch")
 
-    tc = {"a": 1}
+    tc = {
+        "a": 1,
+        "scratch_root": scratch_root,
+    }
+
     lineage_map = {1: [1, 2]}
     descendant_map = {1: [2, 3]}
     canonical_map = {1: "species"}
@@ -169,6 +182,7 @@ def test_init_worker_sets_globals_and_registers_cleanup(monkeypatch, tmp_path):
     assert globals_mod._shared_lineage_map == lineage_map
     assert globals_mod._shared_descendant_map == descendant_map
     assert globals_mod._shared_canonical_map == canonical_map
+    assert globals_mod._shared_rank_idx_map is None
     assert globals_mod._shared_out_dir == out_dir
     assert globals_mod._shared_shard_size == 5000
     assert globals_mod._shared_target_length == 2048
@@ -178,7 +192,7 @@ def test_init_worker_sets_globals_and_registers_cleanup(monkeypatch, tmp_path):
     assert globals_mod._shared_mess_input_file == "input.tsv"
 
     assert calls["db_path"] == "/fake/db"
-    assert calls["registered"] is m.cleanup_ete3_tmpdir
+    assert calls["root"] == scratch_root
 
 
 def test_next_worker_part_name_increments(monkeypatch):
@@ -208,3 +222,42 @@ def test_next_worker_part_name_uses_existing_index(monkeypatch):
 
     assert out == "part-p999-000042.parquet"
     assert globals_mod._worker_part_idx == 42
+
+
+def test_init_ncbi_private_db_uses_scratch_root(
+    monkeypatch,
+    tmp_path,
+):
+    m = importlib.import_module(MODULE)
+    globals_mod = importlib.import_module(GLOBALS_MODULE)
+
+    db_path = tmp_path / "db"
+    db_path.mkdir()
+
+    scratch_root = tmp_path / "scratch"
+    scratch_root.mkdir()
+
+    (db_path / "taxa.sqlite").write_text("fake sqlite db")
+
+    fake_ncbi = object()
+
+    monkeypatch.setattr(m, "get_ncbi", lambda path: fake_ncbi)
+
+    m._init_ncbi_private_db(
+        str(db_path),
+        root=str(scratch_root),
+    )
+
+    tmpdir = Path(globals_mod._ete3_tmpdir)
+
+    assert tmpdir.parent == scratch_root
+    assert tmpdir.is_dir()
+    assert (tmpdir / "taxa.sqlite").is_file()
+    assert globals_mod.NCBI is fake_ncbi
+
+    m.cleanup_ete3_tmpdir()
+
+    assert not tmpdir.exists()
+    assert scratch_root.exists()
+    assert globals_mod._ete3_tmpdir is None
+    assert globals_mod.NCBI is None

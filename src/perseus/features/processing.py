@@ -1,42 +1,38 @@
-import re
-import pandas as pd
-import numpy as np
 import logging
-import random
 import multiprocessing as mp
-
-from functools import lru_cache
-from alive_progress import alive_bar
+import random
 from collections import defaultdict
+from functools import lru_cache
+
+import pandas as pd
+from alive_progress import alive_bar
 
 import perseus.utils.globals as globals
-
+from perseus.features.batching import configure
 from perseus.features.features import (
-    compute_bin_features,
-    compute_sequence_bin_features,
+    candidate_metadata,
+    compute_bin_features as compute_bin_features,
     encode_sequence_bins,
     get_worker_taxonomy_lookup,
+    iter_candidate_features,
+    prepare_sequence_taxonomy,
 )
-
-from perseus.utils.constants import (
-    CANONICAL_RANKS,
-)
-
-from perseus.utils.tax_utils import (
-    get_ncbi,
-    normalize_taxid,
-    get_lineage_path,
-    lineage_to_rank_map,
-)
-
 from perseus.features.init import (
     _init_ncbi_private_db,
     effective_nprocs,
 )
-
+from perseus.utils.constants import (
+    CANONICAL_RANKS,
+)
 from perseus.utils.io_utils import (
     _write_rows_streaming_shards,
     prefetch,
+)
+from perseus.utils.tax_utils import (
+    get_lineage_path,
+    get_ncbi,
+    lineage_to_rank_map,
+    normalize_taxid,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,7 +50,7 @@ def parse_kmers(s):
     """
     if pd.isna(s):
         return []
-    return [x for x in s.split() if ':' in x]
+    return [x for x in s.split() if ":" in x]
 
 
 def extract_tax_counts(kmer_list):
@@ -70,7 +66,7 @@ def extract_tax_counts(kmer_list):
     tax_counts = defaultdict(int)
     for kmer in kmer_list:
         try:
-            tax_str, count_str = kmer.split(':', 1)
+            tax_str, count_str = kmer.split(":", 1)
             tax_norm = normalize_taxid(int(tax_str))
             if tax_norm is None:
                 continue
@@ -78,11 +74,11 @@ def extract_tax_counts(kmer_list):
         except Exception:
             # Any parsing error: skip
             continue
-        
+
         # Ignore non-positive counts
         if count <= 0:
             continue
-        
+
         tax_counts[tax_norm] += count
     return tax_counts
 
@@ -99,7 +95,7 @@ def extract_tax_context_chunk(chunk):
     """
     results = {}
     logger.debug("Processing chunk in extract_tax_context_chunk.")
-    chunk = chunk.dropna(subset=['Kmers'])
+    chunk = chunk.dropna(subset=["Kmers"])
     for row in chunk.itertuples(index=False):
         kmers = parse_kmers(row.Kmers)
         results[row.ID] = extract_tax_counts(kmers)
@@ -107,58 +103,13 @@ def extract_tax_context_chunk(chunk):
 
 
 # Parse "taxid:count" tokens lazily (no full split/explode)
-TOKEN_RE = re.compile(r'(\d+):(\d+)')
-
-def iter_kmer_tokens(kmers_str):
-    """
-    Yield (taxid:int, count:int) one-by-one from the Kmers string.
-
-    Args:
-        kmers_str (str): Kraken2 kmer string
-
-    Yields:
-        tuple[int, int]: (taxid, count) pairs extracted from the string
-    """
-    if not isinstance(kmers_str, str) or not kmers_str:
-        return
-    for m in TOKEN_RE.finditer(kmers_str):
-        yield int(m.group(1)), int(m.group(2))
+from .parsing import TOKEN_RE as TOKEN_RE
+from .parsing import add_to_bins, iter_kmer_tokens
 
 
-def add_to_bins(bin_counts_by_bin, bin_size, taxid, count, cur_pos):
-    """
-    Distribute `count` for `taxid` across fixed-size bins starting at cur_pos
-
-    Mutates bin_counts_by_bin in-place: {bin_idx -> {taxid -> kmer_count}}
-
-    Args:
-        bin_counts_by_bin (dict): Dictionary mapping bin index to {taxid: kmer_count}
-        bin_size (int): Size of each bin
-        taxid (int): Taxonomic ID to distribute
-        count (int): Number of k-mers to distribute
-        cur_pos (int): Current position (start index for distribution)
-
-    Returns:
-        int: The new position after distributing all counts
-    """
-    pos = cur_pos
-    remaining = int(count)
-    while remaining > 0:
-        bin_idx = pos // bin_size
-        offset  = pos %  bin_size
-        space   = bin_size - offset
-        take    = remaining if remaining <= space else space
-        d = bin_counts_by_bin.get(bin_idx)
-        if d is None:
-            d = {}
-            bin_counts_by_bin[bin_idx] = d
-        d[taxid] = d.get(taxid, 0) + take
-        pos      += take
-        remaining -= take
-    return pos
-
-
-def build_tax_context(file_path, db_path, rows_per_chunk=1000, prefetch_buf=64, dispatch_batch=4, threads=0):
+def build_tax_context(
+    file_path, db_path, rows_per_chunk=1000, prefetch_buf=64, dispatch_batch=4, threads=0
+):
     """
     Build a mapping from sequence ID to k-mer taxonomic counts from a Kraken2 classification file
 
@@ -183,7 +134,7 @@ def build_tax_context(file_path, db_path, rows_per_chunk=1000, prefetch_buf=64, 
         usecols=["ID", "Taxonomy", "Kmers"],
         dtype={"ID": "string", "Taxonomy": "string", "Kmers": "string"},
         chunksize=rows_per_chunk,
-        engine="c"
+        engine="c",
     )
 
     # Decide number of workers based on `threads` param (0 = auto)
@@ -205,11 +156,16 @@ def build_tax_context(file_path, db_path, rows_per_chunk=1000, prefetch_buf=64, 
         return tax_context
 
     logger.info(f"Using {nprocs} processes for tax_context build.")
-    with mp.Pool(processes=nprocs, maxtasksperchild=200, initializer=_init_ncbi_private_db, initargs=(db_path,)) as pool:
+    with mp.Pool(
+        processes=nprocs,
+        maxtasksperchild=200,
+        initializer=_init_ncbi_private_db,
+        initargs=(db_path,),
+    ) as pool:
         it = pool.imap_unordered(
             extract_tax_context_chunk,
             prefetch(reader, bufsize=prefetch_buf),
-            chunksize=dispatch_batch
+            chunksize=dispatch_batch,
         )
         pending = []
         with alive_bar(title="Building tax context", unknown="dots_waves") as bar:
@@ -224,6 +180,7 @@ def build_tax_context(file_path, db_path, rows_per_chunk=1000, prefetch_buf=64, 
             tax_context.update(d)
 
     return tax_context
+
 
 @lru_cache(maxsize=8)
 def _load_mess_taxid_map(
@@ -240,12 +197,7 @@ def _load_mess_taxid_map(
     if not mess_true_file:
         return {}
 
-    if (
-        mess_input_file
-        and
-        mess_true_file == mess_input_file
-    ):
-
+    if mess_input_file and mess_true_file == mess_input_file:
         mess_map = pd.read_csv(
             mess_true_file,
             sep="\t",
@@ -256,14 +208,9 @@ def _load_mess_taxid_map(
             ],
         )
 
-        mess_map["tax_id"] = (
-            mess_map["ref"]
-            .str.split("|")
-            .str[1]
-        )
+        mess_map["tax_id"] = mess_map["ref"].str.split("|").str[1]
 
     elif mess_input_file:
-
         mess_df = pd.read_csv(
             mess_true_file,
             sep="\t",
@@ -274,20 +221,12 @@ def _load_mess_taxid_map(
             ],
         )
 
-        mess_df["name"] = (
-            mess_df["name"]
-            .str.split("/")
-            .str[0]
-            .str[:-1]
-        )
+        mess_df["name"] = mess_df["name"].str.split("/").str[0].str[:-1]
 
-        mess_df["name"] = (
-            mess_df["name"]
-            .str.replace(
-                r"\.(\d)\d*(?:_.*)?",
-                r".\1",
-                regex=True,
-            )
+        mess_df["name"] = mess_df["name"].str.replace(
+            r"\.(\d)\d*(?:_.*)?",
+            r".\1",
+            regex=True,
         )
 
         mess_input_df = pd.read_csv(
@@ -296,30 +235,15 @@ def _load_mess_taxid_map(
             header=0,
         )
 
-        if (
-            mess_input_df["tax_id"] == 0
-        ).all():
+        if (mess_input_df["tax_id"] == 0).all():
+            mess_input_df["tax_id"] = mess_input_df["fasta"].str.split("__").str[2]
 
-            mess_input_df["tax_id"] = (
-                mess_input_df["fasta"]
-                .str.split("__")
-                .str[2]
-            )
-
-        mess_input_df["fasta"] = (
-            mess_input_df["fasta"]
-            .str.split("__")
-            .str[-1]
-        )
+        mess_input_df["fasta"] = mess_input_df["fasta"].str.split("__").str[-1]
 
         mess_map = (
-            mess_df
-            .set_index("name")
+            mess_df.set_index("name")
             .join(
-                mess_input_df
-                .set_index("fasta")[
-                    ["tax_id"]
-                ],
+                mess_input_df.set_index("fasta")[["tax_id"]],
                 how="left",
             )
             .reset_index()
@@ -363,17 +287,13 @@ def _cached_true_rank_tuple(
     sequences typically share the same true taxon.
     """
 
-    lineage = (
-        globals._shared_lineage_map.get(
-            int(true_tax),
-            (),
-        )
+    lineage = globals._shared_lineage_map.get(
+        int(true_tax),
+        (),
     )
 
     if not lineage:
-        lineage = get_lineage_path(
-            int(true_tax)
-        )
+        lineage = get_lineage_path(int(true_tax))
 
     if not lineage:
         return None
@@ -383,10 +303,221 @@ def _cached_true_rank_tuple(
         CANONICAL_RANKS,
     )
 
-    return tuple(
-        rank_map.get(rank)
-        for rank in CANONICAL_RANKS
+    return tuple(rank_map.get(rank) for rank in CANONICAL_RANKS)
+
+
+def _parse_evidence(kmers_str, bin_size):
+    bin_counts_by_bin = {}
+
+    tax_totals = defaultdict(int)
+
+    cur_pos = 0
+
+    for taxid, count in iter_kmer_tokens(kmers_str):
+        tax_totals[taxid] += count
+
+        cur_pos = add_to_bins(
+            bin_counts_by_bin,
+            bin_size,
+            taxid,
+            count,
+            cur_pos,
+        )
+
+    return bin_counts_by_bin, tax_totals
+
+
+def _select_candidates(
+    row,
+    tax_totals,
+    min_tax_kmers,
+    keep_taxonomy,
+    resolve_taxid,
+    is_training,
+    topk_taxa,
+    neg_extra,
+    rng,
+):
+    candidates = [t for t, c in tax_totals.items() if c >= min_tax_kmers]
+
+    if not candidates:
+        return []
+
+    candidates.sort(
+        key=tax_totals.get,
+        reverse=True,
     )
+
+    keep_set = set()
+
+    if keep_taxonomy:
+        try:
+            keep = resolve_taxid(row.Taxonomy)
+
+            if keep is not None:
+                keep_set.add(int(keep))
+
+        except Exception:
+            pass
+
+    if is_training:
+        if topk_taxa is not None and topk_taxa > 0 and len(candidates) > topk_taxa:
+            top = candidates[:topk_taxa]
+
+            tail = candidates[topk_taxa:]
+
+        else:
+            top = candidates
+            tail = []
+
+        if neg_extra and tail:
+            m = min(
+                int(neg_extra),
+                len(tail),
+            )
+
+            extra = rng.sample(
+                tail,
+                m,
+            )
+
+        else:
+            extra = []
+
+        selected_candidates = []
+        seen = set()
+
+        for t in top + extra:
+            if t not in seen:
+                seen.add(t)
+
+                selected_candidates.append(t)
+
+        for t in keep_set:
+            if t not in seen and t in tax_totals:
+                seen.add(t)
+
+                selected_candidates.append(t)
+
+        candidates = selected_candidates
+
+    return candidates
+
+
+def _downsample(bin_counts_by_bin, max_bins_per_seq):
+    bin_indices = sorted(bin_counts_by_bin)
+
+    if max_bins_per_seq and len(bin_indices) > max_bins_per_seq:
+        step = len(bin_indices) / max_bins_per_seq
+
+        bin_indices = [bin_indices[int(i * step)] for i in range(max_bins_per_seq)]
+
+    bins_for_sequence = [bin_counts_by_bin[b] for b in bin_indices]
+
+    return bins_for_sequence
+
+
+def _prepare_candidates(candidates, resolve_taxid, shared_canonical):
+    candidate_taxids = []
+    candidate_inputs = []
+
+    for pred_tax in candidates:
+        pred_tax = resolve_taxid(pred_tax)
+
+        if pred_tax is None:
+            continue
+
+        pred_tax = int(pred_tax)
+
+        pred_lineage = globals._shared_lineage_map.get(
+            pred_tax,
+            (),
+        )
+
+        if not pred_lineage:
+            continue
+
+        # Reuse precomputed canonical mappings.
+
+        pred_at_rank = shared_canonical.get(pred_tax)
+
+        if pred_at_rank is None:
+            pred_at_rank = lineage_to_rank_map(
+                pred_lineage,
+                CANONICAL_RANKS,
+            )
+
+        candidate_taxids.append(pred_tax)
+
+        candidate_inputs.append(
+            (
+                pred_lineage,
+                pred_at_rank,
+            )
+        )
+
+    return candidate_taxids, candidate_inputs
+
+
+def _reference_rows(
+    seq_id,
+    true_tax,
+    bins_for_sequence,
+    candidate_taxids,
+    candidate_inputs,
+    true_rank_tuple,
+    taxonomy_lookup,
+    numpy_bins,
+):
+
+    encoded_bins = encode_sequence_bins(bins_for_sequence)
+
+    rows, labels = candidate_metadata(
+        candidate_taxids,
+        candidate_inputs,
+        true_rank_tuple,
+        taxonomy_lookup,
+        CANONICAL_RANKS,
+    )
+
+    sequence_taxonomy = prepare_sequence_taxonomy(
+        encoded_bins.taxids,
+        CANONICAL_RANKS,
+        taxonomy_lookup,
+    )
+
+    features = iter_candidate_features(
+        encoded_bins,
+        sequence_taxonomy,
+        candidate_inputs,
+        ancestor_rows=rows,
+    )
+
+    for (
+        pred_tax,
+        labels_per_rank,
+        bins_vecs,
+    ) in zip(
+        candidate_taxids,
+        labels,
+        features,
+        strict=True,
+    ):
+        yield {
+            "seq_id": seq_id,
+            "taxon": pred_tax,
+            "true_taxon": true_tax,
+            "bins": (bins_vecs if numpy_bins else bins_vecs.tolist()),
+            "labels_per_rank": labels_per_rank,
+        }
+
+
+def _reference_id(row, mess_map):
+    mapped = mess_map.get(str(row.ID))
+    if mapped is not None:
+        return mapped
+    parts = row.ID.split("|", 2) if isinstance(row.ID, str) else []
+    return parts[1] if len(parts) > 1 else row.Taxonomy
 
 
 def process_chunk_iter(
@@ -401,6 +532,8 @@ def process_chunk_iter(
     keep_taxonomy=True,
     seed=0,
     is_training=False,
+    *,
+    numpy_bins=False,
 ):
 
     if chunk.empty:
@@ -419,41 +552,60 @@ def process_chunk_iter(
     if view.empty:
         return
 
+    # Reuse normalization information prepared by extract.
+
+    context_map = globals._shared_tax_context or {}
+
+    normalization = context_map.get(
+        "normalization",
+        {},
+    )
+
+    def resolve_taxid(value):
+        """
+        Resolve a taxid using the precomputed normalization
+        map, falling back to the existing normalization API.
+        """
+
+        try:
+            tid = int(value)
+
+        except (
+            TypeError,
+            ValueError,
+        ):
+            return normalize_taxid(value)
+
+        if tid in normalization:
+            return normalization[tid]
+
+        return normalize_taxid(value)
+
     rng = random.Random(seed)
 
     # Built only once on the first chunk handled
     # by this worker.
-    taxonomy_lookup = (
-        get_worker_taxonomy_lookup(
-            CANONICAL_RANKS
-        )
-    )
+    taxonomy_lookup = get_worker_taxonomy_lookup(CANONICAL_RANKS)
+
+    # Initialize optional cross-sequence batching.
+
+    packed = configure(taxonomy_lookup, numpy_bins, normalization, context_map.get("config"))
 
     if mess_true_file:
         try:
-            mess_taxid_map = (
-                _load_mess_taxid_map(
-                    mess_true_file,
-                    mess_input_file,
-                )
+            mess_taxid_map = _load_mess_taxid_map(
+                mess_true_file,
+                mess_input_file,
             )
         except Exception:
-            logger.exception(
-                "Could not load MESS mapping"
-            )
+            logger.exception("Could not load MESS mapping")
             mess_taxid_map = {}
     else:
         mess_taxid_map = {}
 
-    shared_canonical = (
-        globals._shared_canonical_map
-        or {}
-    )
+    shared_canonical = globals._shared_canonical_map or {}
 
-    for row in view.itertuples(
-        index=False
-    ):
-
+    for row in view.itertuples(index=False):
         seq_id = row.ID
         kmers_str = row.Kmers
 
@@ -462,393 +614,91 @@ def process_chunk_iter(
                 kmers_str,
                 str,
             )
-            or
-            not kmers_str
+            or not kmers_str
         ):
             continue
 
-        # ====================================================
-        # True taxon
-        # ====================================================
-
-        if mess_true_file:
-
-            true_tax_raw = (
-                mess_taxid_map.get(
-                    str(seq_id)
-                )
-            )
-
-            if true_tax_raw is None:
-
-                try:
-                    true_tax_raw = (
-                        row.ID.split("|")[1]
-                    )
-                except Exception:
-                    true_tax_raw = (
-                        row.Taxonomy
-                    )
-
-        else:
-
-            try:
-                true_tax_raw = (
-                    row.ID.split("|")[1]
-                )
-            except Exception:
-                true_tax_raw = (
-                    row.Taxonomy
-                )
-
+        true_tax_raw = _reference_id(row, mess_taxid_map)
         try:
-            true_tax = normalize_taxid(
-                true_tax_raw
-            )
+            true_tax = resolve_taxid(true_tax_raw)
         except Exception:
             continue
 
         if true_tax is None:
             continue
 
-        true_tax = int(
-            true_tax
-        )
+        true_tax = int(true_tax)
 
-        true_rank_tuple = (
-            _cached_true_rank_tuple(
-                true_tax
-            )
-        )
+        true_rank_tuple = _cached_true_rank_tuple(true_tax)
 
         if true_rank_tuple is None:
             continue
 
-        # ====================================================
         # Parse Kraken k-mer evidence once
-        # ====================================================
 
-        bin_counts_by_bin = {}
-
-        tax_totals = defaultdict(
-            int
-        )
-
-        cur_pos = 0
-
-        for taxid, count in iter_kmer_tokens(
-            kmers_str
-        ):
-
-            tax_totals[taxid] += count
-
-            cur_pos = add_to_bins(
-                bin_counts_by_bin,
-                bin_size,
-                taxid,
-                count,
-                cur_pos,
-            )
-
+        bin_counts_by_bin, tax_totals = _parse_evidence(kmers_str, bin_size)
         if not bin_counts_by_bin:
             continue
-
-        # ====================================================
-        # Candidate taxa
-        # ====================================================
-
-        candidates = [
-            t
-            for t, c
-            in tax_totals.items()
-            if c >= min_tax_kmers
-        ]
-
+        candidates = _select_candidates(
+            row,
+            tax_totals,
+            min_tax_kmers,
+            keep_taxonomy,
+            resolve_taxid,
+            is_training,
+            topk_taxa,
+            neg_extra,
+            rng,
+        )
         if not candidates:
             continue
-
-        candidates.sort(
-            key=tax_totals.get,
-            reverse=True,
+        bins_for_sequence = _downsample(bin_counts_by_bin, max_bins_per_seq)
+        candidate_taxids, candidate_inputs = _prepare_candidates(
+            candidates, resolve_taxid, shared_canonical
         )
+        if not candidate_inputs:
+            continue
 
-        keep_set = set()
+        # V8: Packed cross-sequence feature extraction.
 
-        if keep_taxonomy:
-
-            try:
-                keep = normalize_taxid(
-                    row.Taxonomy
-                )
-
-                if keep is not None:
-                    keep_set.add(
-                        int(keep)
-                    )
-
-            except Exception:
-                pass
-
-        if is_training:
-
-            if (
-                topk_taxa is not None
-                and
-                topk_taxa > 0
-                and
-                len(candidates)
-                > topk_taxa
-            ):
-
-                top = candidates[
-                    :topk_taxa
-                ]
-
-                tail = candidates[
-                    topk_taxa:
-                ]
-
-            else:
-
-                top = candidates
-                tail = []
-
-            if neg_extra and tail:
-
-                m = min(
-                    int(neg_extra),
-                    len(tail),
-                )
-
-                extra = rng.sample(
-                    tail,
-                    m,
-                )
-
-            else:
-
-                extra = []
-
-            selected_candidates = []
-            seen = set()
-
-            for t in (
-                top + extra
-            ):
-
-                if t not in seen:
-                    seen.add(t)
-
-                    selected_candidates.append(
-                        t
-                    )
-
-            for t in keep_set:
-
-                if (
-                    t not in seen
-                    and
-                    t in tax_totals
-                ):
-
-                    seen.add(t)
-
-                    selected_candidates.append(
-                        t
-                    )
-
-            candidates = (
-                selected_candidates
-            )
-
-        # ====================================================
-        # Bin downsampling
-        # ====================================================
-
-        bin_indices = sorted(
-            bin_counts_by_bin
-        )
-
-        if (
-            max_bins_per_seq
-            and
-            len(bin_indices)
-            >
-            max_bins_per_seq
-        ):
-
-            step = (
-                len(bin_indices)
-                /
-                max_bins_per_seq
-            )
-
-            bin_indices = [
-                bin_indices[
-                    int(i * step)
-                ]
-                for i
-                in range(
-                    max_bins_per_seq
-                )
-            ]
-
-        bins_for_sequence = [
-            bin_counts_by_bin[b]
-            for b in bin_indices
-        ]
-
-        # ====================================================
-        # Encode bins exactly ONCE for this sequence
-        # ====================================================
-
-        sequence_taxid_set = set()
-
-        for bin_counts in (
-            bins_for_sequence
-        ):
-            sequence_taxid_set.update(
-                bin_counts.keys()
-            )
-
-        sequence_taxids = np.fromiter(
-            sequence_taxid_set,
-            dtype=np.int64,
-            count=len(
-                sequence_taxid_set
-            ),
-        )
-
-        sequence_taxids.sort()
-
-        encoded_bins = (
-            encode_sequence_bins(
+        if packed is not None:
+            handled = yield from packed.submit(
+                seq_id,
+                true_tax,
                 bins_for_sequence,
-                sequence_taxids=(
-                    sequence_taxids
-                ),
+                candidate_taxids,
+                candidate_inputs,
+                true_rank_tuple,
             )
+
+            if handled:
+                continue
+        yield from _reference_rows(
+            seq_id,
+            true_tax,
+            bins_for_sequence,
+            candidate_taxids,
+            candidate_inputs,
+            true_rank_tuple,
+            taxonomy_lookup,
+            numpy_bins,
         )
-
-        # ====================================================
-        # Candidate-specific calculations
-        # ====================================================
-
-        for pred_tax in candidates:
-
-            pred_tax = normalize_taxid(
-                pred_tax
-            )
-
-            if pred_tax is None:
-                continue
-
-            pred_tax = int(
-                pred_tax
-            )
-
-            pred_lineage = (
-                globals
-                ._shared_lineage_map
-                .get(
-                    pred_tax,
-                    (),
-                )
-            )
-
-            if not pred_lineage:
-                continue
-
-            # Prefer already-precomputed canonical map.
-            pred_at_rank = (
-                shared_canonical.get(
-                    pred_tax
-                )
-            )
-
-            if pred_at_rank is None:
-
-                pred_at_rank = (
-                    lineage_to_rank_map(
-                        pred_lineage,
-                        CANONICAL_RANKS,
-                    )
-                )
-
-            labels_per_rank = []
-
-            for ri, rank in enumerate(
-                CANONICAL_RANKS
-            ):
-
-                tr = (
-                    true_rank_tuple[ri]
-                )
-
-                pr = (
-                    pred_at_rank.get(
-                        rank
-                    )
-                )
-
-                labels_per_rank.append(
-                    int(
-                        tr is not None
-                        and
-                        pr is not None
-                        and
-                        tr == pr
-                    )
-                )
-
-            # No bin dictionary parsing here.
-            # No per-bin searchsorted here.
-            # Two matrix multiplies handle all bins.
-            bins_vecs = (
-                compute_sequence_bin_features(
-                    bins=bins_for_sequence,
-                    pred_lineage=pred_lineage,
-                    canonical_ranks=(
-                        CANONICAL_RANKS
-                    ),
-                    lineage_at_rank=(
-                        pred_at_rank
-                    ),
-                    taxonomy_lookup=(
-                        taxonomy_lookup
-                    ),
-                    sequence_taxids=(
-                        sequence_taxids
-                    ),
-                    encoded_bins=(
-                        encoded_bins
-                    ),
-                    return_numpy=False,
-                )
-            )
-
-            yield {
-                "seq_id": seq_id,
-                "taxon": pred_tax,
-                "true_taxon": true_tax,
-                "bins": bins_vecs,
-                "labels_per_rank": (
-                    labels_per_rank
-                ),
-            }
-
+    if packed is not None:
+        yield from packed.flush()
+        if packed.diagnostics:
+            packed.report()
 
 
 def process_chunk_and_write(
-        chunk, 
-        max_bins_per_seq=None,
-        mess_true_file=None, 
-        mess_input_file=None,
-        topk_taxa=8, 
-        min_tax_kmers=10, 
-        neg_extra=4,
-        is_training=False
-    ):
+    chunk,
+    max_bins_per_seq=None,
+    mess_true_file=None,
+    mess_input_file=None,
+    topk_taxa=8,
+    min_tax_kmers=10,
+    neg_extra=4,
+    is_training=False,
+):
     """
     Process a chunk of classified sequences, bin features, generate labels, and write output shards or parquet files
 
@@ -861,86 +711,38 @@ def process_chunk_and_write(
     Returns:
         dict or None: Metadata dictionary from the last written batch, or None if nothing was written
     """
-    logger.debug(f"Processing chunk in process_chunk_and_write.")
-    for_rows = []
-    total_rows = 0
-    wrote_meta = None
-    batch_idx = 0
+    from itertools import islice
 
-    # Controls copied from shared globals
-    shard_size = globals._shared_shard_size
-    target_len = globals._shared_target_length
-    to_dtype   = globals._shared_to_dtype
-    
+    size = globals._shared_shard_size
+    if size < 1:
+        raise ValueError("shard_size must be positive")
+    options = dict(
+        bin_size=1000,
+        min_tax_kmers=min_tax_kmers,
+        max_bins_per_seq=max_bins_per_seq,
+        is_training=is_training,
+        numpy_bins=True,
+    )
     if is_training:
-        logger.debug("Processing in training mode.")
-        for row in process_chunk_iter(
-                chunk, bin_size=1000, 
-                topk_taxa=topk_taxa, 
-                min_tax_kmers=min_tax_kmers, 
-                neg_extra=neg_extra, 
-                max_bins_per_seq=max_bins_per_seq,
-                mess_true_file=mess_true_file, 
-                mess_input_file=mess_input_file,
-                is_training=is_training
-            ):
-            for_rows.append(row)
-            need_flush = False
-            need_flush = (len(for_rows) >= shard_size)
-
-            if need_flush:
-                logger.debug(f"Writing batch {batch_idx} with {len(for_rows)} rows.")
-                meta = _write_rows_streaming_shards(for_rows, max_batch_rows=shard_size,
-                                                    target_length=target_len, to_dtype=to_dtype)
-                logger.debug(f"Batch {batch_idx} written: {meta}")
-                total_rows += meta.get('rows', 0) if meta else 0
-                wrote_meta = meta
-                for_rows.clear()
-                batch_idx += 1
-
-        if for_rows:
-            logger.debug(f"Writing final batch {batch_idx} with {len(for_rows)} rows.")
-            meta_tail = _write_rows_streaming_shards(for_rows, max_batch_rows=shard_size,
-                                                     target_length=target_len, to_dtype=to_dtype)
-            logger.debug(f"Final batch written: {meta_tail}")
-            total_rows += meta_tail.get('rows', 0) if meta_tail else 0
-            wrote_meta = meta_tail or wrote_meta
-
-        logger.debug(f"Total rows written in process_chunk_and_write: {total_rows}")
-        return wrote_meta
-    else:
-        logger.debug("Processing in regular mode.")
-        for row in process_chunk_iter(
-                chunk, 
-                bin_size=1000, 
-                min_tax_kmers=min_tax_kmers, 
-                max_bins_per_seq=max_bins_per_seq,
-                is_training=is_training
-            ):
-            for_rows.append(row)
-            need_flush = False
-            need_flush = (len(for_rows) >= shard_size)
-
-            if need_flush:
-                logger.debug(f"Writing batch {batch_idx} with {len(for_rows)} rows.")
-                meta = _write_rows_streaming_shards(for_rows, max_batch_rows=shard_size,
-                                                    target_length=target_len, to_dtype=to_dtype)
-                logger.debug(f"Batch {batch_idx} written: {meta}")
-                total_rows += meta.get('rows', 0) if meta else 0
-                wrote_meta = meta
-                for_rows.clear()
-                batch_idx += 1
-
-        if for_rows:
-            logger.debug(f"Writing final batch {batch_idx} with {len(for_rows)} rows.")
-            meta_tail = _write_rows_streaming_shards(for_rows, max_batch_rows=shard_size,
-                                                     target_length=target_len, to_dtype=to_dtype)
-            logger.debug(f"Final batch written: {meta_tail}")
-            total_rows += meta_tail.get('rows', 0) if meta_tail else 0
-            wrote_meta = meta_tail or wrote_meta
-
-        logger.debug(f"Total rows written in process_chunk_and_write: {total_rows}")
-        return wrote_meta
+        options.update(
+            topk_taxa=topk_taxa,
+            neg_extra=neg_extra,
+            mess_true_file=mess_true_file,
+            mess_input_file=mess_input_file,
+        )
+    rows = iter(process_chunk_iter(chunk, **options))
+    last = None
+    while batch := list(islice(rows, size)):
+        last = (
+            _write_rows_streaming_shards(
+                batch,
+                max_batch_rows=size,
+                target_length=globals._shared_target_length,
+                to_dtype=globals._shared_to_dtype,
+            )
+            or last
+        )
+    return last
 
 
 def process_chunk_and_write_wrapper(args):
@@ -957,23 +759,32 @@ def process_chunk_and_write_wrapper(args):
     Returns:
         dict or None: Metadata dictionary from the last written batch, or None if nothing was written
     """
-    (chunk, max_bins_per_seq, mess_true_file, mess_input_file, topk_taxa, min_tax_kmers, neg_extra, is_training) = args
-    
+    (
+        chunk,
+        max_bins_per_seq,
+        mess_true_file,
+        mess_input_file,
+        topk_taxa,
+        min_tax_kmers,
+        neg_extra,
+        is_training,
+    ) = args
+
     if is_training:
         return process_chunk_and_write(
-            chunk, 
-            max_bins_per_seq=max_bins_per_seq, 
-            mess_true_file=mess_true_file, 
+            chunk,
+            max_bins_per_seq=max_bins_per_seq,
+            mess_true_file=mess_true_file,
             mess_input_file=mess_input_file,
-            topk_taxa=topk_taxa, 
-            min_tax_kmers=min_tax_kmers, 
+            topk_taxa=topk_taxa,
+            min_tax_kmers=min_tax_kmers,
             neg_extra=neg_extra,
-            is_training=is_training
+            is_training=is_training,
         )
     else:
         return process_chunk_and_write(
-            chunk, 
-            max_bins_per_seq=max_bins_per_seq, 
+            chunk,
+            max_bins_per_seq=max_bins_per_seq,
             min_tax_kmers=min_tax_kmers,
-            is_training=is_training
+            is_training=is_training,
         )

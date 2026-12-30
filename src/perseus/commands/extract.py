@@ -20,112 +20,181 @@ os.environ.setdefault(
     "1",
 )
 
-import re
-import glob
-import json
-import shutil
-import logging
 import argparse as ap
+import json
+import logging
 import multiprocessing as mp
-
+from itertools import chain, islice
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 from alive_progress import alive_bar
 
 import perseus.utils.globals as globals_mod
-
-from perseus.utils.constants import (
-    CANONICAL_RANKS,
-    N_CHANNELS,
-)
-
-from perseus.utils.tax_utils import (
-    get_ncbi,
-    normalize_taxid,
-    canonicalize_rank,
-    get_canonical_taxid_for_rank,
-)
-
+from perseus.features.config import resolve_config
 from perseus.features.init import (
-    init_worker,
-    init_feature_worker,
+    close_database,
     effective_nprocs,
+    init_feature_worker,
+    init_worker,
+    reset_taxonomy_caches,
 )
-
-from perseus.features.tax_precompute import (
-    init_taxonomy_map_worker,
-    fetch_feature_maps,
-)
-
+from perseus.features.parsing import TOKEN_RE
 from perseus.features.processing import (
     process_chunk_and_write,
     process_chunk_and_write_wrapper,
 )
-
-LOG = logging.getLogger(
-    __name__
+from perseus.features.tax_precompute import (
+    fetch_feature_maps_batch,
+    init_taxonomy_map_worker,
+)
+from perseus.utils.constants import (
+    CANONICAL_RANKS,
+    N_CHANNELS,
+)
+from perseus.utils.tax_utils import (
+    get_ncbi,
+    normalize_taxid,
 )
 
-TOKEN_RE = re.compile(
-    r"(\d+):(\d+)"
-)
+LOG = logging.getLogger(__name__)
 
 
 def collect_unique_taxids(
     file_path,
+    *,
+    raw=False,
+    row_ids=None,
 ):
     """
-    Lightweight first pass.
+    Collect distinct taxids from Kraken2 k-mer assignments.
 
-    Does NOT build:
-        sequence -> taxid -> count
+    Parameters
+    ----------
+    file_path : str or Path
+        Kraken2 output file.
 
-    It only collects the distinct taxids needed for
-    taxonomy precomputation.
+    raw : bool
+        Return raw taxids without individual normalization.
+
+    row_ids : set or None
+        Optionally collect numeric sequence-level Kraken2
+        assignments for bulk normalization.
+
+    Returns
+    -------
+    set
+        Unique k-mer taxids.
     """
 
-    taxids = set()
+    ids = set()
 
     with open(
         file_path,
-        "r",
         encoding="utf-8",
         errors="replace",
     ) as fh:
-
         for line in fh:
-
-            parts = (
-                line.rstrip("\n")
-                .split("\t", 4)
+            parts = line.split(
+                "\t",
+                4,
             )
 
             if len(parts) < 5:
                 continue
 
-            kmers = parts[4]
+            # Collect sequence-level taxonomy assignments.
 
-            for match in TOKEN_RE.finditer(
-                kmers
-            ):
-
+            if row_ids is not None and parts[0] == "C":
                 try:
-                    tid = normalize_taxid(
-                        int(
-                            match.group(1)
-                        )
-                    )
+                    row_ids.add(int(parts[2]))
 
-                except Exception:
+                except ValueError:
+                    pass
+
+            # Collect raw k-mer taxids.
+            #
+            # Defer normalization until all unique taxids
+            # have been identified.
+
+            for match in TOKEN_RE.finditer(parts[4]):
+                try:
+                    ids.add(int(match[1]))
+
+                except ValueError:
                     continue
 
-                if tid is not None:
-                    taxids.add(
-                        int(tid)
-                    )
+    # Optimized extraction path.
 
-    return taxids
+    if raw:
+        return ids
+
+    # Preserve normalized output for existing callers.
+
+    return {t for tid in ids if (t := normalize_taxid(tid)) is not None}
+
+
+def build_normalization_map(
+    ids,
+    ncbi,
+):
+    """
+    Normalize taxids using bulk lineage retrieval.
+
+    Live taxids are resolved in batches. Missing and merged
+    taxids fall back to ETE3's scalar lineage lookup.
+
+    Returns
+    -------
+    dict[int, int]
+        Raw taxid to normalized taxid mapping.
+    """
+
+    result = {}
+
+    source = iter(ids)
+
+    bulk = getattr(
+        ncbi,
+        "get_lineage_translator",
+        None,
+    )
+
+    # Process unique taxids in bounded batches.
+
+    for batch in iter(
+        lambda: list(
+            islice(
+                source,
+                512,
+            )
+        ),
+        [],
+    ):
+        paths = bulk(batch) if callable(bulk) else {}
+
+        for tid in batch:
+            path = paths.get(tid)
+
+            # Bulk ETE3 queries can omit merged taxids.
+            #
+            # Use scalar retrieval for those cases to preserve
+            # ETE3's existing merged-taxid resolution.
+
+            if not path and tid:
+                try:
+                    path = ncbi.get_lineage(tid)
+
+                except ValueError:
+                    path = None
+
+            # Keep unresolved taxids unchanged.
+            # Preserve taxid zero.
+
+            result[tid] = int(path[-1]) if path and tid else tid
+
+    return result
 
 
 def read_kraken_file(
@@ -139,11 +208,60 @@ def read_kraken_file(
     target_length=1024,
     to_dtype="float32",
     min_tax_kmers=10,
+    *,
+    config=None,
 ):
+    config = config or resolve_config()
+    workers = config.workers(threads, effective_nprocs)
+    reset_taxonomy_caches()
+    previous = {
+        k: v
+        for k, v in vars(globals_mod).items()
+        if k.startswith("_shared_") or k in ("NCBI", "_ete3_tmpdir")
+    }
+    globals_mod.NCBI = None
+    with TemporaryDirectory(prefix="perseus_extract_") as root:
+        try:
+            return _extract(
+                file_path,
+                output_path,
+                db_path,
+                rows_per_chunk,
+                workers,
+                max_bins_per_seq,
+                shard_size,
+                target_length,
+                to_dtype,
+                min_tax_kmers,
+                config,
+                root,
+            )
+        finally:
+            close_database()
+            for k in tuple(vars(globals_mod)):
+                if (k.startswith("_shared_") or k == "_ete3_tmpdir") and k not in previous:
+                    delattr(globals_mod, k)
+            vars(globals_mod).update(previous)
+            reset_taxonomy_caches()
 
-    LOG.info(
-        "Starting feature extraction..."
-    )
+
+def _extract(
+    file_path,
+    output_path,
+    db_path,
+    rows_per_chunk,
+    nprocs,
+    max_bins_per_seq,
+    shard_size,
+    target_length,
+    to_dtype,
+    min_tax_kmers,
+    config,
+    root,
+):
+    LOG.info("Extraction backend=%s workers=%d", config.backend, nprocs)
+
+    LOG.info("Starting feature extraction...")
 
     mess_true_file = None
     mess_input_file = None
@@ -151,40 +269,45 @@ def read_kraken_file(
     neg_extra = None
     is_training = False
 
-    nprocs = (
-        effective_nprocs()
-        if threads == 0
-        else int(threads)
+    row_ids = set()
+
+    raw_ids = collect_unique_taxids(
+        file_path,
+        raw=True,
+        row_ids=row_ids,
     )
 
-    # ========================================================
-    # Lightweight unique-taxid pass
-    # ========================================================
+    # Initialize the taxonomy database before normalization.
 
-    LOG.info(
-        "Collecting unique taxids..."
+    globals_mod.NCBI = get_ncbi(db_path)
+
+    # Normalize all distinct taxids in bulk.
+
+    normalization = build_normalization_map(
+        raw_ids | row_ids,
+        globals_mod.NCBI,
     )
 
-    all_taxids = (
-        collect_unique_taxids(
-            file_path
-        )
-    )
+    # Preserve the original precomputation taxid set.
+    #
+    # Sequence-level IDs are included in normalization,
+    # but only k-mer taxids determine feature precomputation.
+
+    all_taxids = {normalization[tid] for tid in raw_ids}
+
+    if nprocs > 1:
+        close_database()
+    del raw_ids, row_ids
 
     if not all_taxids:
-        raise RuntimeError(
-            "No valid taxonomic evidence "
-            "was found"
-        )
+        raise RuntimeError("No valid taxonomic evidence was found")
 
     LOG.info(
         "Found %d unique taxids",
         len(all_taxids),
     )
 
-    # ========================================================
     # Precompute only taxonomy information actually used
-    # ========================================================
 
     lineage_map = {}
     canonical_map = {}
@@ -193,82 +316,83 @@ def read_kraken_file(
     # Kept only for compatibility with existing init_worker.
     descendant_map = {}
 
-    if nprocs <= 1:
+    # Group taxids into batches for bulk database retrieval.
+    #
+    # all_taxids is a set, so consume it using an iterator
+    # instead of constructing a second full collection.
 
-        globals_mod.NCBI = get_ncbi(
-            db_path
-        )
+    source = iter(all_taxids)
 
-        iterator = map(
-            fetch_feature_maps,
-            all_taxids,
-        )
+    batches = iter(
+        lambda: list(
+            islice(
+                source,
+                512,
+            )
+        ),
+        [],
+    )
+
+    # Store records returned from single-process or
+    # multiprocessing taxonomy retrieval.
+
+    def store_records(
+        results,
+        bar=None,
+    ):
 
         for (
             tid,
             lineage,
             canonicals,
             rank_idx,
-        ) in iterator:
+        ) in chain.from_iterable(results):
+            lineage_map[tid] = lineage
 
-            lineage_map[tid] = (
-                lineage
-            )
+            canonical_map[tid] = canonicals
 
-            canonical_map[tid] = (
-                canonicals
-            )
+            rank_idx_map[tid] = rank_idx
 
-            rank_idx_map[tid] = (
-                rank_idx
+            if bar is not None:
+                bar()
+
+    # Single-process taxonomy precomputation.
+
+    if nprocs <= 1:
+        store_records(
+            map(
+                fetch_feature_maps_batch,
+                batches,
             )
+        )
+
+    # Multiprocessing taxonomy precomputation.
 
     else:
-
-        # Taxonomy operations vary in cost.
-        # 128 gives much better load balancing than using
-        # rows_per_chunk (which may be ~20,000).
-        map_chunksize = 128
-
         with mp.Pool(
             processes=nprocs,
             initializer=init_taxonomy_map_worker,
-            initargs=(db_path,),
+            initargs=(db_path, root),
         ) as pool:
-
-            iterator = pool.imap_unordered(
-                fetch_feature_maps,
-                all_taxids,
-                chunksize=map_chunksize,
+            results = pool.imap_unordered(
+                fetch_feature_maps_batch,
+                batches,
+                chunksize=1,
             )
 
             with alive_bar(
                 len(all_taxids),
                 title="Precomputing taxonomy",
             ) as bar:
+                store_records(
+                    results,
+                    bar,
+                )
 
-                for (
-                    tid,
-                    lineage,
-                    canonicals,
-                    rank_idx,
-                ) in iterator:
-
-                    lineage_map[tid] = lineage
-                    canonical_map[tid] = canonicals
-                    rank_idx_map[tid] = rank_idx
-
-                    bar()
-
-    # ========================================================
     # Validate taxonomy compatibility
-    # ========================================================
 
-    missing_taxids = [
-        tid
-        for tid in all_taxids
-        if tid > 0 and not lineage_map.get(tid)
-    ]
+    close_database()
+    missing_taxids = [tid for tid in all_taxids if tid > 0 and not lineage_map.get(tid)]
 
     if missing_taxids:
         raise ValueError(
@@ -279,270 +403,217 @@ def read_kraken_file(
             "from the same Kraken2 database as the input."
         )
 
-    LOG.info(
-        "Taxonomy precomputation complete"
-    )
+    LOG.info("Taxonomy precomputation complete")
 
-    # ========================================================
     # Output
-    # ========================================================
 
-    out_dir = Path(
-        output_path
-    )
+    out_dir = Path(output_path)
 
     out_dir.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    # Existing init_worker accepts tax_context.
-    # Feature extraction no longer needs the huge map.
-    tax_context = {}
+    # Share the normalization lookup with extraction workers.
 
-    manager = mp.Manager()
+    tax_context = {
+        "normalization": normalization,
+        "scratch_root": root,
+        "config": config,
+    }
 
-    manifest_paths = (
-        manager.list()
-    )
+    from contextlib import nullcontext
 
-    # ========================================================
-    # Single actual processing pass
-    # ========================================================
-
-    with pd.read_csv(
-        file_path,
-        sep="\t",
-        header=None,
-        names=[
-            "Classified",
-            "ID",
-            "Taxonomy",
-            "Length",
-            "Kmers",
-        ],
-        dtype={
-            "Classified": "category",
-            "ID": "string",
-            "Taxonomy": "string",
-            "Length": "int32",
-            "Kmers": "string",
-        },
-        engine="c",
-        chunksize=rows_per_chunk,
-    ) as reader:
-
-        if nprocs <= 1:
-
-            init_worker(
-                tax_context,
-                lineage_map,
-                descendant_map,
-                canonical_map,
-                str(out_dir),
-                db_path,
-                shard_size,
-                target_length,
-                to_dtype,
-                manifest_paths,
-            )
-
-            globals_mod._shared_rank_idx_map = (
-                rank_idx_map
-            )
-
-            with alive_bar(
-                title="Processing chunks",
-                unknown="dots_waves",
-            ) as bar:
-
-                for chunk in reader:
-
-                    process_chunk_and_write(
-                        chunk,
-                        max_bins_per_seq=(
-                            max_bins_per_seq
-                        ),
-                        mess_true_file=(
-                            mess_true_file
-                        ),
-                        mess_input_file=(
-                            mess_input_file
-                        ),
-                        topk_taxa=topk_taxa,
-                        min_tax_kmers=(
-                            min_tax_kmers
-                        ),
-                        neg_extra=neg_extra,
-                        is_training=(
-                            is_training
-                        ),
-                    )
-
-                    bar()
-
-        else:
-
-            with mp.Pool(
-                processes=nprocs,
-                initializer=init_feature_worker,
-                initargs=(
+    with mp.Manager() if nprocs > 1 else nullcontext() as manager:
+        manifest_paths = manager.list() if manager else []
+        with pd.read_csv(
+            file_path,
+            sep="\t",
+            header=None,
+            names=[
+                "Classified",
+                "ID",
+                "Taxonomy",
+                "Length",
+                "Kmers",
+            ],
+            dtype={
+                "Classified": "category",
+                "ID": "string",
+                "Taxonomy": "string",
+                "Length": "int32",
+                "Kmers": "string",
+            },
+            engine="c",
+            chunksize=rows_per_chunk,
+        ) as reader:
+            if nprocs <= 1:
+                init_worker(
                     tax_context,
                     lineage_map,
                     descendant_map,
                     canonical_map,
-                    rank_idx_map,
                     str(out_dir),
                     db_path,
                     shard_size,
                     target_length,
                     to_dtype,
                     manifest_paths,
-                ),
-            ) as pool:
-
-                results = pool.imap_unordered(
-                    process_chunk_and_write_wrapper,
-                    (
-                        (
-                            chunk,
-                            max_bins_per_seq,
-                            mess_true_file,
-                            mess_input_file,
-                            topk_taxa,
-                            min_tax_kmers,
-                            neg_extra,
-                            is_training,
-                        )
-                        for chunk in reader
-                    ),
-                    chunksize=1,
                 )
 
+                globals_mod._shared_rank_idx_map = rank_idx_map
+
                 with alive_bar(
-                    title=(
-                        "Processing chunks"
-                    ),
+                    title="Processing chunks",
                     unknown="dots_waves",
                 ) as bar:
+                    for chunk in reader:
+                        process_chunk_and_write(
+                            chunk,
+                            max_bins_per_seq=(max_bins_per_seq),
+                            mess_true_file=(mess_true_file),
+                            mess_input_file=(mess_input_file),
+                            topk_taxa=topk_taxa,
+                            min_tax_kmers=(min_tax_kmers),
+                            neg_extra=neg_extra,
+                            is_training=(is_training),
+                        )
 
-                    for _ in results:
-                        # No gc.collect() after every chunk.
                         bar()
 
-    # ========================================================
-    # Manifest
-    # ========================================================
+            else:
+                with mp.Pool(
+                    processes=nprocs,
+                    initializer=init_feature_worker,
+                    initargs=(
+                        tax_context,
+                        lineage_map,
+                        descendant_map,
+                        canonical_map,
+                        rank_idx_map,
+                        str(out_dir),
+                        db_path,
+                        shard_size,
+                        target_length,
+                        to_dtype,
+                        manifest_paths,
+                    ),
+                ) as pool:
+                    results = pool.imap_unordered(
+                        process_chunk_and_write_wrapper,
+                        (
+                            (
+                                chunk,
+                                max_bins_per_seq,
+                                mess_true_file,
+                                mess_input_file,
+                                topk_taxa,
+                                min_tax_kmers,
+                                neg_extra,
+                                is_training,
+                            )
+                            for chunk in reader
+                        ),
+                        chunksize=1,
+                    )
 
-    mani = {
-        "source": str(
-            file_path
-        ),
-        "outputs": list(
-            manifest_paths
-        ),
-        "channels": N_CHANNELS,
-        "target_length": int(
-            target_length
-        ),
-        "dtype": str(
-            to_dtype
-        ),
-        "shard_size": shard_size,
-        "topk_taxa": topk_taxa,
-        "min_tax_kmers": (
-            min_tax_kmers
-        ),
-        "neg_extra": neg_extra,
-        "labels": {
-            "labels_per_rank": (
-                f"length "
-                f"{len(CANONICAL_RANKS)}; "
-                f"equality per canonical rank"
-            ),
-            "rank_index": (
-                f"index in CANONICAL_RANKS: "
-                f"{CANONICAL_RANKS}"
-            ),
-        },
-    }
+                    with alive_bar(
+                        title=("Processing chunks"),
+                        unknown="dots_waves",
+                    ) as bar:
+                        for _ in results:
+                            # No gc.collect() after every chunk.
+                            bar()
 
-    mani_path = (
-        out_dir
-        /
-        "manifest.json"
-    )
+        # Manifest
 
-    with open(
-        mani_path,
-        "w",
-    ) as fh:
+        mani = {
+            "source": str(file_path),
+            "outputs": list(manifest_paths),
+            "channels": N_CHANNELS,
+            "target_length": int(target_length),
+            "dtype": str(to_dtype),
+            "shard_size": shard_size,
+            "topk_taxa": topk_taxa,
+            "min_tax_kmers": (min_tax_kmers),
+            "neg_extra": neg_extra,
+            "labels": {
+                "labels_per_rank": (f"length {len(CANONICAL_RANKS)}; equality per canonical rank"),
+                "rank_index": (f"index in CANONICAL_RANKS: {CANONICAL_RANKS}"),
+            },
+        }
 
-        json.dump(
-            mani,
-            fh,
-            indent=2,
+        mani["extraction"] = {
+            "backend": config.backend,
+            "policy": config.policy,
+            "workers": nprocs,
+            "batch": config.batch_size,
+            "pair_limit": config.pair_limit,
+        }
+        mani_path = out_dir / "manifest.json"
+
+        with open(
+            mani_path,
+            "w",
+        ) as fh:
+            json.dump(
+                mani,
+                fh,
+                indent=2,
+            )
+
+        LOG.info(
+            "Wrote shard manifest -> %s",
+            mani_path,
         )
 
-    LOG.info(
-        "Wrote shard manifest -> %s",
-        mani_path,
-    )
-
-    manager.shutdown()
 
 def main():
-    parser = ap.ArgumentParser(description='Chunked and parallel processing of Kraken output')
-    parser.add_argument('file_path', type=str, help='Path to the Kraken output file')
-    parser.add_argument('output_path', type=str, help='Path to output directory')
-    parser.add_argument('db_dir', type=str, help="Directory containing ETE3 taxonomy database ")
-    
-    parser.add_argument('--rows-per-chunk', type=int, default=20000, help='Rows per DataFrame chunk for pools')
-    parser.add_argument('--max-bins-per-seq', type=int, default=None, help='Max bins per (seq_id, taxon) (default: None)')
-    parser.add_argument('--shard-size', type=int, default=4096, help='Samples per shard (.pt)')
-    parser.add_argument('--target-length', type=int, default=0,
-                        help='Resample time to this length for shards (0 = pad to shard max)')
-    parser.add_argument('--to-dtype', choices=['float32','float16','bfloat16'], default='float32',
-                        help='Stored dtype for shard tensor')
-    parser.add_argument('--min-tax-kmers', type=int, default=0,
-                        help='Minimum k-mers assigned to a taxon for it to be considered')
-    parser.add_argument('--threads', type=int, default=0, help='Number of worker processes (0=auto)')
+    from perseus.features.arguments import add_extract_arguments
 
-    args = parser.parse_args()
-    
+    parser = ap.ArgumentParser()
+    add_extract_arguments(parser)
+    run_extract(parser.parse_args())
+
+
+def run_extract(args):
+    config = resolve_config(
+        args.backend,
+        args.packed_batch_size,
+        args.packed_pair_limit,
+        args.batch_policy,
+        args.batch_diagnostics,
+    )
+    if args.shard_size < 1 or args.rows_per_chunk < 1:
+        raise ValueError("Shard and chunk sizes must be positive")
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(message)s",
         datefmt="%H:%M:%S",
     )
-    
-    if not os.path.exists(args.db_dir):
-        LOG.error("ETE3 taxonomy database not found at %s", args.db_dir / "taxa.sqlite")
-        LOG.error("Run `perseus setup --db-dir %s` first", args.db_dir)
-        raise SystemExit(1) 
-    
-    globals_mod.NCBI = get_ncbi(args.db_dir)  # Initialize NCBI in main process for single-threaded mode
+
+    if not (Path(args.db_dir) / "taxa.sqlite").is_file():
+        LOG.error("ETE3 taxonomy database not found at %s", Path(args.db_dir) / "taxa.sqlite")
+        LOG.error("Run `perseus setup %s` first", args.db_dir)
+        raise SystemExit(1)
 
     # Run extraction
     read_kraken_file(
-        args.file_path, 
+        args.file_path,
         args.output_path,
         args.db_dir,
-        rows_per_chunk=args.rows_per_chunk, 
-        threads=args.threads, 
+        rows_per_chunk=args.rows_per_chunk,
+        threads=args.threads,
         max_bins_per_seq=args.max_bins_per_seq,
         shard_size=args.shard_size,
-        target_length=args.target_length, 
+        target_length=args.target_length,
         to_dtype=args.to_dtype,
         min_tax_kmers=args.min_tax_kmers,
+        config=config,
     )
-        
-    # Cleanup ETE3 temp dirs
-    for tmpdir in glob.glob("/tmp/perseus_ete3db_*"):
-        tmpdir = Path(tmpdir)
-        if tmpdir.exists():
-            shutil.rmtree(tmpdir)
-            LOG.debug("Deleted temp dir: %s", tmpdir)
 
-if __name__ == '__main__':
+
+
+if __name__ == "__main__":
     main()

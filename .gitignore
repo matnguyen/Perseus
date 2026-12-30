@@ -205,3 +205,7 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Compiled feature extraction backends
+src/perseus/features/_packed_cpu.so
+src/perseus/features/_packed_cuda.so

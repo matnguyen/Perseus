@@ -1,0 +1,25 @@
+name: CUDA validation
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Require kernel confirmation with Nsight Systems
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  cuda:
+    if: github.ref == 'refs/heads/main' && vars.PERSEUS_GPU_CI == '1'
+    environment: gpu-validation
+    runs-on: [self-hosted, linux, x64, perseus-a100]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check GPU extraction and exact output
+        env:
+          PERSEUS_TEST_NSYS: ${{ inputs.profile && '1' || '0' }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/perseus-cache
+        run: bash tools/test_gpu.sh
