@@ -55,7 +55,7 @@ __global__ void perseus_packed_rows(
                     truth, taxids, ancestors, rank, out, labels);
 }
 
-extern "C" int perseus_cuda_v9(
+extern "C" int perseus_packed_cuda(
     I rows, I m, cudaStream_t stream, const I* ptr, const I* seq,
     const I* sb, const I* bp, const I* obs, const float* weights,
     const I* candidates, const I* leaves, const I* truth, const I* taxids,

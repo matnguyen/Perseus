@@ -7,7 +7,7 @@ using I = std::int64_t;
 // Packed Perseus feature extraction
 // ============================================================
 
-extern "C" void perseus_packed_v8(
+extern "C" void perseus_packed_cpu(
     I n,
     I R,
 

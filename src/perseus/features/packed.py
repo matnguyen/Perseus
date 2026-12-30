@@ -361,12 +361,12 @@ def _kernel():
     lib = ctypes.CDLL(
         str(
             Path(__file__).with_name(
-                "_packed_v8.so"
+                "_packed_cpu.so"
             )
         )
     )
 
-    fn = lib.perseus_packed_v8
+    fn = lib.perseus_packed_cpu
 
     fn.argtypes = [
         ctypes.c_int64,
@@ -593,19 +593,33 @@ class PackedEncoder:
 
         self.pair_limit = pair_limit
 
-        mode = os.environ.get("PERSEUS_PACKED_BACKEND", "numpy").strip().lower()
-        if mode == "cuda_v10":
-            from .packed_cuda_v10 import CudaEvaluatorV10
-            self.evaluate = CudaEvaluatorV10(lookup)
-        elif mode == "cuda":
+        mode = os.environ.get(
+            "PERSEUS_PACKED_BACKEND",
+            "numpy",
+        ).strip().lower()
+
+        if mode == "cuda":
+
             from .packed_cuda import CudaEvaluator
-            self.evaluate = CudaEvaluator(lookup)
+
+            self.evaluate = CudaEvaluator(
+                lookup
+            )
+
         elif mode == "native":
+
             self.evaluate = evaluate_native
+
         elif mode == "numpy":
+
             self.evaluate = evaluate
+
         else:
-            raise ValueError(f"Unknown PERSEUS_PACKED_BACKEND={mode!r}")
+
+            raise ValueError(
+                f"Unknown PERSEUS_PACKED_BACKEND={mode!r}. "
+                "Expected numpy, native, or cuda."
+            )
 
         self.pending = []
         self.pairs = 0

@@ -206,5 +206,6 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# Locally compiled Perseus feature extraction backend
-src/perseus/features/_packed_v8.so
+# Compiled feature extraction backends
+src/perseus/features/_packed_cpu.so
+src/perseus/features/_packed_cuda.so
