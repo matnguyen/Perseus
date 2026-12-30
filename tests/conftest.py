@@ -104,3 +104,16 @@ def tmp_outdir(tmp_path, monkeypatch):
     m = importlib.import_module(MODULE)
     m._shared_out_dir = str(tmp_path)
     return tmp_path
+
+
+
+@pytest.fixture(autouse=True)
+def reset_packed_environment(monkeypatch):
+    """Isolate feature tests from external backend configuration."""
+
+    for variable in (
+        "PERSEUS_PACKED_BACKEND",
+        "PERSEUS_PACKED_BATCH",
+        "PERSEUS_PACKED_PAIRS", "PERSEUS_BATCH_POLICY",
+    ):
+        monkeypatch.delenv(variable, raising=False)

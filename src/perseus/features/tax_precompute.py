@@ -12,13 +12,13 @@ from perseus.features.init import (
 
 
 def init_taxonomy_map_worker(
-    db_path,
+    db_path, root=None,
 ):
     """
     Initialize a private ETE/NCBI database for a multiprocessing worker.
     """
     _init_ncbi_private_db(
-        db_path
+        db_path, root
     )
 
 

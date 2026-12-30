@@ -21,7 +21,9 @@ os.environ.setdefault(
 )
 
 import re
-import glob
+from tempfile import TemporaryDirectory
+from perseus.features.config import resolve_config
+from perseus.features.init import reset_taxonomy_caches, close_database
 import json
 import shutil
 import logging
@@ -269,7 +271,29 @@ def read_kraken_file(
     target_length=1024,
     to_dtype="float32",
     min_tax_kmers=10,
+    *, config=None,
 ):
+    config = config or resolve_config()
+    workers = config.workers(threads, effective_nprocs)
+    reset_taxonomy_caches()
+    previous = globals_mod.NCBI
+    previous_context = globals_mod._shared_tax_context
+    globals_mod.NCBI = None
+    with TemporaryDirectory(prefix="perseus_extract_") as root:
+        try:
+            return _extract(file_path, output_path, db_path, rows_per_chunk, workers,
+                max_bins_per_seq, shard_size, target_length, to_dtype, min_tax_kmers, config, root)
+        finally:
+            close_database()
+            globals_mod.NCBI = previous
+            globals_mod._shared_tax_context = previous_context
+            globals_mod._ete3_tmpdir = None
+            reset_taxonomy_caches()
+
+def _extract(file_path, output_path, db_path, rows_per_chunk, nprocs,
+    max_bins_per_seq, shard_size, target_length, to_dtype, min_tax_kmers, config, root):
+    LOG.info("Extraction backend=%s workers=%d",config.backend,nprocs)
+
 
     LOG.info(
         "Starting feature extraction..."
@@ -280,24 +304,6 @@ def read_kraken_file(
     topk_taxa = None
     neg_extra = None
     is_training = False
-
-    nprocs = (
-        effective_nprocs()
-        if threads == 0
-        else int(threads)
-    )
-
-    # ========================================================
-    # Lightweight unique-taxid pass
-    # ========================================================
-
-    LOG.info(
-        "Collecting unique taxids..."
-    )
-
-    # ========================================================
-    # Collect distinct raw k-mer and sequence-level taxids.
-    # ========================================================
 
     row_ids = set()
 
@@ -336,6 +342,7 @@ def read_kraken_file(
         for tid in raw_ids
     }
 
+    close_database()
     del raw_ids, row_ids
 
     if not all_taxids:
@@ -411,6 +418,7 @@ def read_kraken_file(
 
     if nprocs <= 1:
 
+        globals_mod.NCBI = get_ncbi(db_path)
         store_records(
             map(
                 fetch_feature_maps_batch,
@@ -427,7 +435,7 @@ def read_kraken_file(
         with mp.Pool(
             processes=nprocs,
             initializer=init_taxonomy_map_worker,
-            initargs=(db_path,),
+            initargs=(db_path,root),
         ) as pool:
 
             results = pool.imap_unordered(
@@ -450,6 +458,7 @@ def read_kraken_file(
     # Validate taxonomy compatibility
     # ========================================================
 
+    close_database()
     missing_taxids = [
         tid
         for tid in all_taxids
@@ -487,199 +496,192 @@ def read_kraken_file(
     # ========================================================
 
     tax_context = {
-        "normalization": normalization,
+        "normalization": normalization, "scratch_root": root, "config": config,
     }
 
-    manager = mp.Manager()
+    from contextlib import nullcontext
+    with (mp.Manager() if nprocs > 1 else nullcontext()) as manager:
+        manifest_paths = manager.list() if manager else []
+        with pd.read_csv(
+            file_path,
+            sep="\t",
+            header=None,
+            names=[
+                "Classified",
+                "ID",
+                "Taxonomy",
+                "Length",
+                "Kmers",
+            ],
+            dtype={
+                "Classified": "category",
+                "ID": "string",
+                "Taxonomy": "string",
+                "Length": "int32",
+                "Kmers": "string",
+            },
+            engine="c",
+            chunksize=rows_per_chunk,
+        ) as reader:
 
-    manifest_paths = (
-        manager.list()
-    )
+            if nprocs <= 1:
 
-    # ========================================================
-    # Single actual processing pass
-    # ========================================================
-
-    with pd.read_csv(
-        file_path,
-        sep="\t",
-        header=None,
-        names=[
-            "Classified",
-            "ID",
-            "Taxonomy",
-            "Length",
-            "Kmers",
-        ],
-        dtype={
-            "Classified": "category",
-            "ID": "string",
-            "Taxonomy": "string",
-            "Length": "int32",
-            "Kmers": "string",
-        },
-        engine="c",
-        chunksize=rows_per_chunk,
-    ) as reader:
-
-        if nprocs <= 1:
-
-            init_worker(
-                tax_context,
-                lineage_map,
-                descendant_map,
-                canonical_map,
-                str(out_dir),
-                db_path,
-                shard_size,
-                target_length,
-                to_dtype,
-                manifest_paths,
-            )
-
-            globals_mod._shared_rank_idx_map = (
-                rank_idx_map
-            )
-
-            with alive_bar(
-                title="Processing chunks",
-                unknown="dots_waves",
-            ) as bar:
-
-                for chunk in reader:
-
-                    process_chunk_and_write(
-                        chunk,
-                        max_bins_per_seq=(
-                            max_bins_per_seq
-                        ),
-                        mess_true_file=(
-                            mess_true_file
-                        ),
-                        mess_input_file=(
-                            mess_input_file
-                        ),
-                        topk_taxa=topk_taxa,
-                        min_tax_kmers=(
-                            min_tax_kmers
-                        ),
-                        neg_extra=neg_extra,
-                        is_training=(
-                            is_training
-                        ),
-                    )
-
-                    bar()
-
-        else:
-
-            with mp.Pool(
-                processes=nprocs,
-                initializer=init_feature_worker,
-                initargs=(
+                init_worker(
                     tax_context,
                     lineage_map,
                     descendant_map,
                     canonical_map,
-                    rank_idx_map,
                     str(out_dir),
                     db_path,
                     shard_size,
                     target_length,
                     to_dtype,
                     manifest_paths,
-                ),
-            ) as pool:
+                )
 
-                results = pool.imap_unordered(
-                    process_chunk_and_write_wrapper,
-                    (
-                        (
-                            chunk,
-                            max_bins_per_seq,
-                            mess_true_file,
-                            mess_input_file,
-                            topk_taxa,
-                            min_tax_kmers,
-                            neg_extra,
-                            is_training,
-                        )
-                        for chunk in reader
-                    ),
-                    chunksize=1,
+                globals_mod._shared_rank_idx_map = (
+                    rank_idx_map
                 )
 
                 with alive_bar(
-                    title=(
-                        "Processing chunks"
-                    ),
+                    title="Processing chunks",
                     unknown="dots_waves",
                 ) as bar:
 
-                    for _ in results:
-                        # No gc.collect() after every chunk.
+                    for chunk in reader:
+
+                        process_chunk_and_write(
+                            chunk,
+                            max_bins_per_seq=(
+                                max_bins_per_seq
+                            ),
+                            mess_true_file=(
+                                mess_true_file
+                            ),
+                            mess_input_file=(
+                                mess_input_file
+                            ),
+                            topk_taxa=topk_taxa,
+                            min_tax_kmers=(
+                                min_tax_kmers
+                            ),
+                            neg_extra=neg_extra,
+                            is_training=(
+                                is_training
+                            ),
+                        )
+
                         bar()
 
-    # ========================================================
-    # Manifest
-    # ========================================================
+            else:
 
-    mani = {
-        "source": str(
-            file_path
-        ),
-        "outputs": list(
-            manifest_paths
-        ),
-        "channels": N_CHANNELS,
-        "target_length": int(
-            target_length
-        ),
-        "dtype": str(
-            to_dtype
-        ),
-        "shard_size": shard_size,
-        "topk_taxa": topk_taxa,
-        "min_tax_kmers": (
-            min_tax_kmers
-        ),
-        "neg_extra": neg_extra,
-        "labels": {
-            "labels_per_rank": (
-                f"length "
-                f"{len(CANONICAL_RANKS)}; "
-                f"equality per canonical rank"
+                with mp.Pool(
+                    processes=nprocs,
+                    initializer=init_feature_worker,
+                    initargs=(
+                        tax_context,
+                        lineage_map,
+                        descendant_map,
+                        canonical_map,
+                        rank_idx_map,
+                        str(out_dir),
+                        db_path,
+                        shard_size,
+                        target_length,
+                        to_dtype,
+                        manifest_paths,
+                    ),
+                ) as pool:
+
+                    results = pool.imap_unordered(
+                        process_chunk_and_write_wrapper,
+                        (
+                            (
+                                chunk,
+                                max_bins_per_seq,
+                                mess_true_file,
+                                mess_input_file,
+                                topk_taxa,
+                                min_tax_kmers,
+                                neg_extra,
+                                is_training,
+                            )
+                            for chunk in reader
+                        ),
+                        chunksize=1,
+                    )
+
+                    with alive_bar(
+                        title=(
+                            "Processing chunks"
+                        ),
+                        unknown="dots_waves",
+                    ) as bar:
+
+                        for _ in results:
+                            # No gc.collect() after every chunk.
+                            bar()
+
+        # ========================================================
+        # Manifest
+        # ========================================================
+
+        mani = {
+            "source": str(
+                file_path
             ),
-            "rank_index": (
-                f"index in CANONICAL_RANKS: "
-                f"{CANONICAL_RANKS}"
+            "outputs": list(
+                manifest_paths
             ),
-        },
-    }
+            "channels": N_CHANNELS,
+            "target_length": int(
+                target_length
+            ),
+            "dtype": str(
+                to_dtype
+            ),
+            "shard_size": shard_size,
+            "topk_taxa": topk_taxa,
+            "min_tax_kmers": (
+                min_tax_kmers
+            ),
+            "neg_extra": neg_extra,
+            "labels": {
+                "labels_per_rank": (
+                    f"length "
+                    f"{len(CANONICAL_RANKS)}; "
+                    f"equality per canonical rank"
+                ),
+                "rank_index": (
+                    f"index in CANONICAL_RANKS: "
+                    f"{CANONICAL_RANKS}"
+                ),
+            },
+        }
 
-    mani_path = (
-        out_dir
-        /
-        "manifest.json"
-    )
-
-    with open(
-        mani_path,
-        "w",
-    ) as fh:
-
-        json.dump(
-            mani,
-            fh,
-            indent=2,
+        mani_path = (
+            out_dir
+            /
+            "manifest.json"
         )
 
-    LOG.info(
-        "Wrote shard manifest -> %s",
-        mani_path,
-    )
+        with open(
+            mani_path,
+            "w",
+        ) as fh:
 
-    manager.shutdown()
+            json.dump(
+                mani,
+                fh,
+                indent=2,
+            )
+
+        LOG.info(
+            "Wrote shard manifest -> %s",
+            mani_path,
+        )
+
+
 
 def main():
     parser = ap.ArgumentParser(description='Chunked and parallel processing of Kraken output')
@@ -707,7 +709,7 @@ def main():
     )
     
     if not os.path.exists(args.db_dir):
-        LOG.error("ETE3 taxonomy database not found at %s", args.db_dir / "taxa.sqlite")
+        LOG.error("ETE3 taxonomy database not found at %s", Path(args.db_dir) / "taxa.sqlite")
         LOG.error("Run `perseus setup --db-dir %s` first", args.db_dir)
         raise SystemExit(1) 
 
@@ -724,13 +726,7 @@ def main():
         to_dtype=args.to_dtype,
         min_tax_kmers=args.min_tax_kmers,
     )
-        
-    # Cleanup ETE3 temp dirs
-    for tmpdir in glob.glob("/tmp/perseus_ete3db_*"):
-        tmpdir = Path(tmpdir)
-        if tmpdir.exists():
-            shutil.rmtree(tmpdir)
-            LOG.debug("Deleted temp dir: %s", tmpdir)
+
 
 if __name__ == '__main__':
     main()
