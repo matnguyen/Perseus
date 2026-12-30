@@ -1,6 +1,5 @@
 import re
 import pandas as pd
-import numpy as np
 import logging
 import random
 import multiprocessing as mp
@@ -13,7 +12,9 @@ import perseus.utils.globals as globals
 
 from perseus.features.features import (
     compute_bin_features,
-    compute_sequence_bin_features,
+    compute_encoded_sequence_features,
+    prepare_candidate_context,
+    prepare_sequence_taxonomy,
     encode_sequence_bins,
     get_worker_taxonomy_lookup,
 )
@@ -702,37 +703,11 @@ def process_chunk_iter(
         # Encode bins exactly ONCE for this sequence
         # ====================================================
 
-        sequence_taxid_set = set()
-
-        for bin_counts in (
+        encoded_bins = encode_sequence_bins(
             bins_for_sequence
-        ):
-            sequence_taxid_set.update(
-                bin_counts.keys()
-            )
-
-        sequence_taxids = np.fromiter(
-            sequence_taxid_set,
-            dtype=np.int64,
-            count=len(
-                sequence_taxid_set
-            ),
         )
 
-        sequence_taxids.sort()
-
-        encoded_bins = (
-            encode_sequence_bins(
-                bins_for_sequence,
-                sequence_taxids=(
-                    sequence_taxids
-                ),
-            )
-        )
-
-        # ====================================================
-        # Candidate-specific calculations
-        # ====================================================
+        sequence_taxonomy = None
 
         for pred_tax in candidates:
 
@@ -801,31 +776,25 @@ def process_chunk_iter(
                     )
                 )
 
-            # No bin dictionary parsing here.
-            # No per-bin searchsorted here.
-            # Two matrix multiplies handle all bins.
-            bins_vecs = (
-                compute_sequence_bin_features(
-                    bins=bins_for_sequence,
-                    pred_lineage=pred_lineage,
-                    canonical_ranks=(
-                        CANONICAL_RANKS
-                    ),
-                    lineage_at_rank=(
-                        pred_at_rank
-                    ),
-                    taxonomy_lookup=(
-                        taxonomy_lookup
-                    ),
-                    sequence_taxids=(
-                        sequence_taxids
-                    ),
-                    encoded_bins=(
-                        encoded_bins
-                    ),
-                    return_numpy=False,
+            # Skip taxonomy lookups entirely if no candidate has a lineage.
+            if sequence_taxonomy is None:
+
+                sequence_taxonomy = prepare_sequence_taxonomy(
+                    encoded_bins.taxids,
+                    CANONICAL_RANKS,
+                    taxonomy_lookup,
                 )
+
+            context = prepare_candidate_context(
+                sequence_taxonomy,
+                pred_lineage,
+                pred_at_rank,
             )
+
+            bins_vecs = compute_encoded_sequence_features(
+                encoded_bins,
+                context,
+            ).tolist()
 
             yield {
                 "seq_id": seq_id,

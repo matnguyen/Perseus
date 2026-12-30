@@ -626,106 +626,100 @@ def prepare_sequence_feature_context(
     taxonomy_lookup=None,
 ):
 
-    canonical_ranks_key = tuple(
-        canonical_ranks
+    taxonomy = prepare_sequence_taxonomy(
+        _to_unique_taxids(sequence_taxids),
+        canonical_ranks,
+        taxonomy_lookup,
     )
 
-    _, rank_arange, _ = (
-        _cached_rank_helpers(
-            canonical_ranks_key
-        )
+    return prepare_candidate_context(
+        taxonomy,
+        pred_lineage,
+        lineage_at_rank,
     )
 
-    taxids = _to_unique_taxids(
-        sequence_taxids
-    )
 
-    pred_anc_arr = (
-        _build_predicted_ancestor_array(
-            pred_lineage,
-            canonical_ranks_key,
-            lineage_at_rank,
-        )
-    )
+@dataclass(slots=True)
+class SequenceTaxonomy:
+    canonical_ranks: tuple
+    taxids: np.ndarray
+    ancestors: np.ndarray
+    at_rank: np.ndarray
 
-    n_taxa = len(taxids)
-    n_ranks = len(
-        canonical_ranks_key
-    )
 
-    if n_taxa == 0:
+def prepare_sequence_taxonomy(
+    taxids,
+    canonical_ranks,
+    taxonomy_lookup=None,
+):
+    """Use sorted, unique taxids in the same order as the encoded columns."""
 
-        support_matrix = np.empty(
-            (0, n_ranks),
-            dtype=np.float32,
-        )
+    ranks = tuple(canonical_ranks)
 
-        in_matrix = np.empty(
-            (0, n_ranks),
-            dtype=np.float32,
-        )
+    _, rank_arange, _ = _cached_rank_helpers(ranks)
 
-    else:
+    if taxids.size:
 
-        ancestor_table, rank_idx = (
-            _get_taxonomy_arrays(
-                taxids,
-                canonical_ranks_key,
-                taxonomy_lookup,
-            )
-        )
-
-        pred_present = (
-            pred_anc_arr != -1
-        )
-
-        anc_match = (
-            ancestor_table
-            ==
-            pred_anc_arr[None, :]
-        )
-
-        support_mask = (
-            pred_present[None, :]
-            &
-            anc_match
-        )
-
-        at_node = (
-            taxids[:, None]
-            ==
-            pred_anc_arr[None, :]
+        ancestors, rank_idx = _get_taxonomy_arrays(
+            taxids,
+            ranks,
+            taxonomy_lookup,
         )
 
         at_rank = (
             rank_idx[:, None]
-            ==
-            rank_arange[None, :]
+            == rank_arange[None, :]
         )
 
-        in_mask = (
-            support_mask
-            &
-            (
-                at_node
-                |
-                at_rank
-            )
+    else:
+
+        ancestors = np.empty(
+            (0, len(ranks)),
+            dtype=np.int64,
         )
 
-        support_matrix = (
-            support_mask.astype(
-                np.float32,
-                copy=False,
-            )
+        at_rank = np.empty(
+            ancestors.shape,
+            dtype=bool,
         )
 
-        in_matrix = (
-            in_mask.astype(
-                np.float32,
-                copy=False,
-            )
-        )
+    return SequenceTaxonomy(
+        ranks,
+        taxids,
+        ancestors,
+        at_rank,
+    )
+
+
+def prepare_candidate_context(
+    taxonomy,
+    pred_lineage,
+    lineage_at_rank=None,
+):
+    """Compare one candidate with the observed taxa without modifying shared arrays."""
+
+    canonical_ranks_key = taxonomy.canonical_ranks
+    taxids = taxonomy.taxids
+
+    pred_anc_arr = _build_predicted_ancestor_array(
+        pred_lineage,
+        canonical_ranks_key,
+        lineage_at_rank,
+    )
+
+    support_mask = (
+        (pred_anc_arr != -1)
+        & (taxonomy.ancestors == pred_anc_arr)
+    )
+
+    at_node = taxids[:, None] == pred_anc_arr
+
+    in_mask = support_mask & (
+        at_node | taxonomy.at_rank
+    )
+
+    support_matrix = support_mask.astype(np.float32)
+    in_matrix = in_mask.astype(np.float32)
 
     leaf = (
         int(pred_lineage[-1])
@@ -875,7 +869,7 @@ def compute_encoded_sequence_features(
     feature_context: SequenceFeatureContext,
 ):
 
-    if not np.array_equal(
+    if encoded_bins.taxids is not feature_context.taxids and not np.array_equal(
         encoded_bins.taxids,
         feature_context.taxids,
     ):
