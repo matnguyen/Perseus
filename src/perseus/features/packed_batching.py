@@ -29,17 +29,80 @@ def _extend(lookup, raw_ids):
 
 
 def configure(lookup, numpy_bins, normalization):
-    policy = os.getenv("PERSEUS_BATCH_POLICY", "legacy")
+    backend = os.getenv(
+        "PERSEUS_PACKED_BACKEND",
+        "numpy",
+    ).strip().lower()
+
+    # Use the optimized batching policy by default for CUDA.
+    default_policy = "expanded" if backend == "cuda" else "legacy"
+
+    policy = os.getenv(
+        "PERSEUS_BATCH_POLICY",
+        default_policy,
+    ).strip().lower()
+
     if policy == "legacy":
-        return PackedEncoder.configured(lookup, numpy_bins)
+        return PackedEncoder.configured(
+            lookup,
+            numpy_bins,
+        )
+
     if policy not in ("audit", "expanded"):
-        raise ValueError("PERSEUS_BATCH_POLICY must be legacy, audit or expanded")
-    size = int(os.getenv("PERSEUS_PACKED_BATCH", "0"))
-    if size <= 0 or lookup is None:
-        raise ValueError("Batch diagnostics require a lookup and PERSEUS_PACKED_BATCH > 0")
-    return BatchEncoder(lookup, numpy_bins, size,
-                        int(os.getenv("PERSEUS_PACKED_PAIRS", "131072")),
-                        normalization, policy)
+        raise ValueError(
+            "PERSEUS_BATCH_POLICY must be "
+            "legacy, audit or expanded"
+        )
+
+    # Backend-specific batch capacities.
+    if backend == "cuda":
+        default_batch = 1024
+        default_pairs = 1_048_576
+    else:
+        default_batch = 128
+        default_pairs = 131_072
+
+    size = int(
+        os.getenv(
+            "PERSEUS_PACKED_BATCH",
+            str(default_batch),
+        )
+    )
+
+    pair_limit = int(
+        os.getenv(
+            "PERSEUS_PACKED_PAIRS",
+            str(default_pairs),
+        )
+    )
+
+    # Explicitly disable packed processing.
+    if size == 0:
+        return None
+
+    if size < 0:
+        raise ValueError(
+            "PERSEUS_PACKED_BATCH must be non-negative"
+        )
+
+    if pair_limit <= 0:
+        raise ValueError(
+            "PERSEUS_PACKED_PAIRS must be positive"
+        )
+
+    if lookup is None:
+        raise ValueError(
+            "Packed batching requires a taxonomy lookup"
+        )
+
+    return BatchEncoder(
+        lookup,
+        numpy_bins,
+        size,
+        pair_limit,
+        normalization,
+        policy,
+    )
 
 
 class BatchEncoder(PackedEncoder):
