@@ -40,6 +40,8 @@ from perseus.utils.io_utils import (
     prefetch,
 )
 
+from perseus.features.packed import PackedEncoder
+
 logger = logging.getLogger(__name__)
 
 
@@ -473,6 +475,15 @@ def process_chunk_iter(
         )
     )
 
+    # ========================================================
+    # Initialize optional cross-sequence batching.
+    # ========================================================
+
+    packed = PackedEncoder.configured(
+        taxonomy_lookup,
+        numpy_bins,
+    )
+
     if mess_true_file:
         try:
             mess_taxid_map = (
@@ -743,15 +754,8 @@ def process_chunk_iter(
         ]
 
         # ====================================================
-        # Encode spatial bins exactly once per sequence.
-        # ====================================================
-
-        encoded_bins = encode_sequence_bins(
-            bins_for_sequence
-        )
-
-        # ====================================================
-        # Collect valid candidates and their metadata.
+        # Collect valid candidates and their metadata before
+        # selecting the feature extraction backend.
         # ====================================================
 
         candidate_taxids = []
@@ -816,9 +820,33 @@ def process_chunk_iter(
             continue
 
         # ====================================================
-        # Retrieve precomputed candidate ancestors and
-        # construct rank labels.
+        # V8: Packed cross-sequence feature extraction.
         # ====================================================
+
+        if packed is not None:
+
+            handled = yield from packed.submit(
+                seq_id,
+                true_tax,
+                bins_for_sequence,
+                candidate_taxids,
+                candidate_inputs,
+                true_rank_tuple,
+            )
+
+            if handled:
+                continue
+
+        # ====================================================
+        # V7: Existing feature extraction implementation.
+        #
+        # Used when packed extraction is disabled or the
+        # current sequence cannot use packed computation.
+        # ====================================================
+
+        encoded_bins = encode_sequence_bins(
+            bins_for_sequence
+        )
 
         rows, labels = candidate_metadata(
             candidate_taxids,
@@ -828,19 +856,11 @@ def process_chunk_iter(
             CANONICAL_RANKS,
         )
 
-        # ====================================================
-        # Prepare taxonomy information for observed taxids.
-        # ====================================================
-
         sequence_taxonomy = prepare_sequence_taxonomy(
             encoded_bins.taxids,
             CANONICAL_RANKS,
             taxonomy_lookup,
         )
-
-        # ====================================================
-        # Evaluate candidates using indexed ancestor rows.
-        # ====================================================
 
         features = iter_candidate_features(
             encoded_bins,
@@ -848,11 +868,6 @@ def process_chunk_iter(
             candidate_inputs,
             ancestor_rows=rows,
         )
-
-        # ====================================================
-        # Preserve the original candidate order and output
-        # representation.
-        # ====================================================
 
         for (
             pred_tax,
@@ -867,15 +882,27 @@ def process_chunk_iter(
 
             yield {
                 "seq_id": seq_id,
+
                 "taxon": pred_tax,
+
                 "true_taxon": true_tax,
+
                 "bins": (
                     bins_vecs
                     if numpy_bins
                     else bins_vecs.tolist()
                 ),
+
                 "labels_per_rank": labels_per_rank,
             }
+
+    # ========================================================
+    # Flush remaining packed sequences at the end of the chunk.
+    # ========================================================
+
+    if packed is not None:
+
+        yield from packed.flush()
 
 
 def process_chunk_and_write(
