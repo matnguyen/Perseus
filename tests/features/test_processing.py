@@ -460,9 +460,12 @@ def test_process_chunk_and_write_shards(monkeypatch):
         topk_taxa=8,
         neg_extra=0,
         keep_taxonomy=True,
+        *,
+        numpy_bins=False,
     ):
-        for r in fake_rows:
-            yield r
+        assert numpy_bins is True
+
+        yield from fake_rows
 
     monkeypatch.setattr(m, "process_chunk_iter", fake_process_chunk_iter)
 

@@ -401,6 +401,8 @@ def process_chunk_iter(
     keep_taxonomy=True,
     seed=0,
     is_training=False,
+    *,
+    numpy_bins=False,
 ):
 
     if chunk.empty:
@@ -847,7 +849,11 @@ def process_chunk_iter(
                 "seq_id": seq_id,
                 "taxon": pred_tax,
                 "true_taxon": true_tax,
-                "bins": bins_vecs.tolist(),
+                "bins": (
+                    bins_vecs
+                    if numpy_bins
+                    else bins_vecs.tolist()
+                ),
                 "labels_per_rank": (
                     labels_per_rank
                 ),
@@ -890,14 +896,16 @@ def process_chunk_and_write(
     if is_training:
         logger.debug("Processing in training mode.")
         for row in process_chunk_iter(
-                chunk, bin_size=1000, 
-                topk_taxa=topk_taxa, 
-                min_tax_kmers=min_tax_kmers, 
-                neg_extra=neg_extra, 
+                chunk,
+                bin_size=1000,
+                topk_taxa=topk_taxa,
+                min_tax_kmers=min_tax_kmers,
+                neg_extra=neg_extra,
                 max_bins_per_seq=max_bins_per_seq,
-                mess_true_file=mess_true_file, 
+                mess_true_file=mess_true_file,
                 mess_input_file=mess_input_file,
-                is_training=is_training
+                is_training=is_training,
+                numpy_bins=True,
             ):
             for_rows.append(row)
             need_flush = False
@@ -926,11 +934,12 @@ def process_chunk_and_write(
     else:
         logger.debug("Processing in regular mode.")
         for row in process_chunk_iter(
-                chunk, 
-                bin_size=1000, 
-                min_tax_kmers=min_tax_kmers, 
+                chunk,
+                bin_size=1000,
+                min_tax_kmers=min_tax_kmers,
                 max_bins_per_seq=max_bins_per_seq,
-                is_training=is_training
+                is_training=is_training,
+                numpy_bins=True,
             ):
             for_rows.append(row)
             need_flush = False
