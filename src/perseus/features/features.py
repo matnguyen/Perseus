@@ -979,6 +979,289 @@ def compute_encoded_sequence_features(
     return result
 
 
+def iter_candidate_features(
+    encoded_bins,
+    taxonomy,
+    candidates,
+):
+    """
+    Compute features for multiple candidates simultaneously.
+
+    Parameters
+    ----------
+    encoded_bins : EncodedSequenceBins
+        Spatially encoded k-mer counts for one sequence.
+
+    taxonomy : SequenceTaxonomy
+        Precomputed taxonomy information for observed taxids.
+
+    candidates : list
+        List of (pred_lineage, pred_at_rank) pairs.
+
+    Yields
+    ------
+    np.ndarray
+        Feature matrix of shape (n_bins, 1 + 3 * n_ranks)
+        for each candidate, preserving input order.
+    """
+
+    if (
+        encoded_bins.taxids is not taxonomy.taxids
+        and not np.array_equal(
+            encoded_bins.taxids,
+            taxonomy.taxids,
+        )
+    ):
+        raise ValueError(
+            "Encoded bins and taxonomy use different taxid ordering"
+        )
+
+    x = encoded_bins.counts
+    totals = encoded_bins.totals
+
+    n_bins, n_taxa = x.shape
+
+    ranks = taxonomy.canonical_ranks
+
+    # ========================================================
+    # Estimate temporary memory usage per candidate.
+    # Limit block size for long contigs and complex sequences.
+    # ========================================================
+
+    size = (
+        16 * len(ranks) * (n_taxa + 2 * n_bins + 1)
+        + 16 * n_bins
+    )
+
+    limit = max(
+        1,
+        min(
+            64,
+            (8 * 1024**2) // size,
+        ),
+    )
+
+    # ========================================================
+    # Compute normalization denominators once per sequence.
+    # ========================================================
+
+    denom = np.where(
+        totals > 0,
+        totals,
+        1.0,
+    )
+
+    # ========================================================
+    # Process candidates in bounded blocks.
+    # ========================================================
+
+    for start in range(
+        0,
+        len(candidates),
+        limit,
+    ):
+
+        block = candidates[
+            start:start + limit
+        ]
+
+        # ----------------------------------------------------
+        # Small candidate sets use the existing implementation.
+        # ----------------------------------------------------
+
+        if len(block) <= 2:
+
+            for lineage, mapping in block:
+
+                context = prepare_candidate_context(
+                    taxonomy,
+                    lineage,
+                    mapping,
+                )
+
+                yield compute_encoded_sequence_features(
+                    encoded_bins,
+                    context,
+                )
+
+            continue
+
+        # ----------------------------------------------------
+        # Construct predicted ancestor arrays for all candidates.
+        #
+        # Shape: (candidates, 1, ranks)
+        # ----------------------------------------------------
+
+        predicted = np.array(
+            [
+                [
+                    -1
+                    if (value := mapping.get(rank)) is None
+                    else int(value)
+                    for rank in ranks
+                ]
+                for _, mapping in block
+            ],
+            dtype=np.int64,
+        )[:, None, :]
+
+        # ----------------------------------------------------
+        # Construct candidate support masks.
+        #
+        # taxonomy.ancestors: (taxa, ranks)
+        # predicted:          (candidates, 1, ranks)
+        # support:            (candidates, taxa, ranks)
+        # ----------------------------------------------------
+
+        support = (
+            (predicted != -1)
+            &
+            (taxonomy.ancestors == predicted)
+        )
+
+        # ----------------------------------------------------
+        # Identify exact node matches.
+        #
+        # Shape: (candidates, taxa, ranks)
+        # ----------------------------------------------------
+
+        at_node = (
+            taxonomy.taxids[:, None]
+            ==
+            predicted
+        )
+
+        # ----------------------------------------------------
+        # Construct candidate membership masks.
+        #
+        # Shape: (candidates, taxa, ranks)
+        # ----------------------------------------------------
+
+        membership = support & (
+            at_node | taxonomy.at_rank
+        )
+
+        # ----------------------------------------------------
+        # Batched matrix multiplication.
+        #
+        # (bins, taxa)
+        #     @
+        # (candidates, taxa, ranks)
+        #     ->
+        # (candidates, bins, ranks)
+        # ----------------------------------------------------
+
+        supported = (
+            x
+            @
+            support.astype(np.float32)
+        )
+
+        inside = (
+            x
+            @
+            membership.astype(np.float32)
+        )
+
+        # ----------------------------------------------------
+        # Initialize output features.
+        #
+        # Shape: (candidates, bins, 22)
+        # ----------------------------------------------------
+
+        result = np.zeros(
+            (
+                len(block),
+                n_bins,
+                1 + 3 * len(ranks),
+            ),
+            dtype=np.float32,
+        )
+
+        # ----------------------------------------------------
+        # Normalize evidence across all candidates and bins.
+        #
+        # Preserve existing feature ordering:
+        #   0       : leaf
+        #   1::3    : in lineage
+        #   2::3    : out of lineage
+        #   3::3    : descendant
+        # ----------------------------------------------------
+
+        result[:, :, 1::3] = (
+            inside
+            /
+            denom[:, None]
+        )
+
+        result[:, :, 2::3] = (
+            (
+                totals[:, None]
+                -
+                supported
+            )
+            /
+            denom[:, None]
+        )
+
+        result[:, :, 3::3] = (
+            (
+                supported
+                -
+                inside
+            )
+            /
+            denom[:, None]
+        )
+
+        # ----------------------------------------------------
+        # Vectorized leaf feature computation.
+        #
+        # Downsampling can remove a candidate's leaf taxid
+        # from the retained bins.
+        # ----------------------------------------------------
+
+        if n_taxa:
+
+            leaves = np.asarray(
+                [
+                    int(lineage[-1])
+                    for lineage, _ in block
+                ],
+                dtype=np.int64,
+            )
+
+            positions = np.searchsorted(
+                taxonomy.taxids,
+                leaves,
+            ).clip(
+                max=n_taxa - 1
+            )
+
+            found = (
+                taxonomy.taxids[positions]
+                ==
+                leaves
+            )
+
+            np.divide(
+                x[:, positions].T,
+                denom,
+                out=result[:, :, 0],
+                where=(
+                    found[:, None]
+                    &
+                    (totals > 0)
+                ),
+            )
+
+        # ----------------------------------------------------
+        # Yield individual candidates in their original order.
+        # ----------------------------------------------------
+
+        yield from result
+
+
 # ============================================================
 # Public sequence API
 # ============================================================

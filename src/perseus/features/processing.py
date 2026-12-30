@@ -12,8 +12,7 @@ import perseus.utils.globals as globals
 
 from perseus.features.features import (
     compute_bin_features,
-    compute_encoded_sequence_features,
-    prepare_candidate_context,
+    iter_candidate_features,
     prepare_sequence_taxonomy,
     encode_sequence_bins,
     get_worker_taxonomy_lookup,
@@ -707,7 +706,12 @@ def process_chunk_iter(
             bins_for_sequence
         )
 
-        sequence_taxonomy = None
+        # ====================================================
+        # Collect valid candidates and their metadata.
+        # ====================================================
+
+        candidate_info = []
+        candidate_inputs = []
 
         for pred_tax in candidates:
 
@@ -735,6 +739,7 @@ def process_chunk_iter(
                 continue
 
             # Prefer already-precomputed canonical map.
+
             pred_at_rank = (
                 shared_canonical.get(
                     pred_tax
@@ -749,6 +754,10 @@ def process_chunk_iter(
                         CANONICAL_RANKS,
                     )
                 )
+
+            # ------------------------------------------------
+            # Construct training labels.
+            # ------------------------------------------------
 
             labels_per_rank = []
 
@@ -776,36 +785,73 @@ def process_chunk_iter(
                     )
                 )
 
-            # Skip taxonomy lookups entirely if no candidate has a lineage.
-            if sequence_taxonomy is None:
+            # ------------------------------------------------
+            # Store metadata and feature computation inputs.
+            # ------------------------------------------------
 
-                sequence_taxonomy = prepare_sequence_taxonomy(
-                    encoded_bins.taxids,
-                    CANONICAL_RANKS,
-                    taxonomy_lookup,
+            candidate_info.append(
+                (
+                    pred_tax,
+                    labels_per_rank,
                 )
-
-            context = prepare_candidate_context(
-                sequence_taxonomy,
-                pred_lineage,
-                pred_at_rank,
             )
 
-            bins_vecs = compute_encoded_sequence_features(
-                encoded_bins,
-                context,
-            ).tolist()
+            candidate_inputs.append(
+                (
+                    pred_lineage,
+                    pred_at_rank,
+                )
+            )
+
+        # ====================================================
+        # Skip sequences without valid candidate lineages.
+        # ====================================================
+
+        if not candidate_inputs:
+            continue
+
+        # ====================================================
+        # Prepare taxonomy information ONCE per sequence.
+        # ====================================================
+
+        sequence_taxonomy = prepare_sequence_taxonomy(
+            encoded_bins.taxids,
+            CANONICAL_RANKS,
+            taxonomy_lookup,
+        )
+
+        # ====================================================
+        # Compute features for multiple candidates together.
+        # ====================================================
+
+        features = iter_candidate_features(
+            encoded_bins,
+            sequence_taxonomy,
+            candidate_inputs,
+        )
+
+        # ====================================================
+        # Yield rows in the original candidate order.
+        # ====================================================
+
+        for (
+            pred_tax,
+            labels_per_rank,
+        ), bins_vecs in zip(
+            candidate_info,
+            features,
+            strict=True,
+        ):
 
             yield {
                 "seq_id": seq_id,
                 "taxon": pred_tax,
                 "true_taxon": true_tax,
-                "bins": bins_vecs,
+                "bins": bins_vecs.tolist(),
                 "labels_per_rank": (
                     labels_per_rank
                 ),
             }
-
 
 
 def process_chunk_and_write(
