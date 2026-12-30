@@ -1,5 +1,5 @@
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Iterable, Mapping, Optional, Sequence
 
@@ -210,10 +210,157 @@ def _cached_taxid_metadata(
 
 @dataclass(slots=True)
 class TaxonomyLookup:
+
     canonical_ranks: tuple
+
     taxids: np.ndarray
+
     ancestor_table: np.ndarray
+
     rank_idx: np.ndarray
+
+    # Precomputed mapping from taxid to numerical row index.
+    row_by_taxid: dict = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self):
+
+        self.row_by_taxid = {
+            tid: i
+            for i, tid in enumerate(
+                self.taxids.tolist()
+            )
+        }
+
+
+def candidate_metadata(
+    taxids,
+    candidates,
+    truth,
+    lookup,
+    ranks,
+):
+    """
+    Retrieve candidate ancestor rows and construct rank labels.
+
+    Parameters
+    ----------
+    taxids : list[int]
+        Normalized candidate taxids in output order.
+
+    candidates : list
+        Candidate (lineage, canonical mapping) pairs.
+
+    truth : tuple
+        Reference taxids at canonical ranks.
+
+    lookup : TaxonomyLookup or None
+        Precomputed taxonomy arrays.
+
+    ranks : sequence
+        Canonical taxonomic ranks.
+
+    Returns
+    -------
+    tuple
+        Candidate ancestor matrix or None, and rank labels.
+    """
+
+    if len(taxids) != len(candidates):
+
+        raise ValueError(
+            "Candidate and taxid counts differ"
+        )
+
+    # ========================================================
+    # Vectorized path for candidate-rich sequences.
+    # ========================================================
+
+    if (
+        lookup is not None
+        and len(taxids) >= 8
+        and lookup.canonical_ranks == tuple(ranks)
+    ):
+
+        try:
+
+            positions = [
+                lookup.row_by_taxid[t]
+                for t in taxids
+            ]
+
+        except KeyError:
+
+            # Preserve the original behavior for taxa missing
+            # from the worker's precomputed lookup.
+            pass
+
+        else:
+
+            # ------------------------------------------------
+            # Gather candidate ancestor rows.
+            #
+            # Shape: (n_candidates, n_ranks)
+            # ------------------------------------------------
+
+            rows = lookup.ancestor_table[
+                positions
+            ]
+
+            # ------------------------------------------------
+            # Convert reference ranks to numerical form.
+            #
+            # Missing ancestors use the existing -1 sentinel.
+            # ------------------------------------------------
+
+            expected = np.asarray(
+                [
+                    -1 if t is None else t
+                    for t in truth
+                ],
+                dtype=np.int64,
+            )
+
+            # ------------------------------------------------
+            # Construct all rank labels simultaneously.
+            #
+            # Missing ancestors must never match each other.
+            # ------------------------------------------------
+
+            labels = (
+                (rows != -1)
+                &
+                (rows == expected)
+            ).astype(
+                np.uint8
+            ).tolist()
+
+            return rows, labels
+
+    # ========================================================
+    # Scalar fallback for small candidate sets and incomplete
+    # taxonomy lookups.
+    # ========================================================
+
+    labels = [
+        [
+            int(
+                t is not None
+                and t == mapping.get(rank)
+            )
+            for rank, t in zip(
+                ranks,
+                truth,
+                strict=True,
+            )
+        ]
+        for _, mapping in candidates
+    ]
+
+    return None, labels
 
 
 def _to_unique_taxids(
@@ -434,6 +581,43 @@ def _get_taxonomy_arrays(
     n_ranks = len(
         canonical_ranks_key
     )
+
+    # ========================================================
+    # Fast path: all observed taxids are present in the
+    # precomputed worker taxonomy lookup.
+    # ========================================================
+
+    if (
+        taxonomy_lookup is not None
+        and taxonomy_lookup.canonical_ranks
+        == canonical_ranks_key
+    ):
+
+        index = taxonomy_lookup.row_by_taxid
+
+        try:
+
+            positions = [
+                index[t]
+                for t in taxids.tolist()
+            ]
+
+        except KeyError:
+
+            # Preserve the existing fallback logic for
+            # unexpected or unresolved observed taxids.
+            pass
+
+        else:
+
+            return (
+                taxonomy_lookup.ancestor_table[
+                    positions
+                ],
+                taxonomy_lookup.rank_idx[
+                    positions
+                ],
+            )
 
     ancestors = np.full(
         (n_taxa, n_ranks),
@@ -1039,6 +1223,8 @@ def iter_candidate_features(
     encoded_bins,
     taxonomy,
     candidates,
+    *,
+    ancestor_rows=None,
 ):
     """
     Compute features for multiple candidates simultaneously.
@@ -1148,18 +1334,36 @@ def iter_candidate_features(
         # Shape: (candidates, 1, ranks)
         # ----------------------------------------------------
 
-        predicted = np.array(
-            [
+        # ====================================================
+        # Use precomputed candidate ancestor rows when
+        # available. Preserve the existing construction
+        # for callers without indexed metadata.
+        # ====================================================
+
+        if ancestor_rows is None:
+
+            predicted = np.array(
                 [
-                    -1
-                    if (value := mapping.get(rank)) is None
-                    else int(value)
-                    for rank in ranks
-                ]
-                for _, mapping in block
-            ],
-            dtype=np.int64,
-        )[:, None, :]
+                    [
+                        -1
+                        if (
+                            value := mapping.get(rank)
+                        ) is None
+                        else int(value)
+                        for rank in ranks
+                    ]
+                    for _, mapping in block
+                ],
+                dtype=np.int64,
+            )[:, None, :]
+
+        else:
+
+            predicted = ancestor_rows[
+                start:start + len(block),
+                None,
+                :,
+            ]
 
         # ----------------------------------------------------
         # Construct candidate support masks.

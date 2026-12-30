@@ -11,6 +11,7 @@ from collections import defaultdict
 import perseus.utils.globals as globals
 
 from perseus.features.features import (
+    candidate_metadata,
     compute_bin_features,
     iter_candidate_features,
     prepare_sequence_taxonomy,
@@ -742,7 +743,7 @@ def process_chunk_iter(
         ]
 
         # ====================================================
-        # Encode bins exactly ONCE for this sequence
+        # Encode spatial bins exactly once per sequence.
         # ====================================================
 
         encoded_bins = encode_sequence_bins(
@@ -753,7 +754,7 @@ def process_chunk_iter(
         # Collect valid candidates and their metadata.
         # ====================================================
 
-        candidate_info = []
+        candidate_taxids = []
         candidate_inputs = []
 
         for pred_tax in candidates:
@@ -781,62 +782,23 @@ def process_chunk_iter(
             if not pred_lineage:
                 continue
 
-            # Prefer already-precomputed canonical map.
+            # ------------------------------------------------
+            # Reuse precomputed canonical mappings.
+            # ------------------------------------------------
 
-            pred_at_rank = (
-                shared_canonical.get(
-                    pred_tax
-                )
+            pred_at_rank = shared_canonical.get(
+                pred_tax
             )
 
             if pred_at_rank is None:
 
-                pred_at_rank = (
-                    lineage_to_rank_map(
-                        pred_lineage,
-                        CANONICAL_RANKS,
-                    )
+                pred_at_rank = lineage_to_rank_map(
+                    pred_lineage,
+                    CANONICAL_RANKS,
                 )
 
-            # ------------------------------------------------
-            # Construct training labels.
-            # ------------------------------------------------
-
-            labels_per_rank = []
-
-            for ri, rank in enumerate(
-                CANONICAL_RANKS
-            ):
-
-                tr = (
-                    true_rank_tuple[ri]
-                )
-
-                pr = (
-                    pred_at_rank.get(
-                        rank
-                    )
-                )
-
-                labels_per_rank.append(
-                    int(
-                        tr is not None
-                        and
-                        pr is not None
-                        and
-                        tr == pr
-                    )
-                )
-
-            # ------------------------------------------------
-            # Store metadata and feature computation inputs.
-            # ------------------------------------------------
-
-            candidate_info.append(
-                (
-                    pred_tax,
-                    labels_per_rank,
-                )
+            candidate_taxids.append(
+                pred_tax
             )
 
             candidate_inputs.append(
@@ -854,7 +816,20 @@ def process_chunk_iter(
             continue
 
         # ====================================================
-        # Prepare taxonomy information ONCE per sequence.
+        # Retrieve precomputed candidate ancestors and
+        # construct rank labels.
+        # ====================================================
+
+        rows, labels = candidate_metadata(
+            candidate_taxids,
+            candidate_inputs,
+            true_rank_tuple,
+            taxonomy_lookup,
+            CANONICAL_RANKS,
+        )
+
+        # ====================================================
+        # Prepare taxonomy information for observed taxids.
         # ====================================================
 
         sequence_taxonomy = prepare_sequence_taxonomy(
@@ -864,24 +839,28 @@ def process_chunk_iter(
         )
 
         # ====================================================
-        # Compute features for multiple candidates together.
+        # Evaluate candidates using indexed ancestor rows.
         # ====================================================
 
         features = iter_candidate_features(
             encoded_bins,
             sequence_taxonomy,
             candidate_inputs,
+            ancestor_rows=rows,
         )
 
         # ====================================================
-        # Yield rows in the original candidate order.
+        # Preserve the original candidate order and output
+        # representation.
         # ====================================================
 
         for (
             pred_tax,
             labels_per_rank,
-        ), bins_vecs in zip(
-            candidate_info,
+            bins_vecs,
+        ) in zip(
+            candidate_taxids,
+            labels,
             features,
             strict=True,
         ):
@@ -895,9 +874,7 @@ def process_chunk_iter(
                     if numpy_bins
                     else bins_vecs.tolist()
                 ),
-                "labels_per_rank": (
-                    labels_per_rank
-                ),
+                "labels_per_rank": labels_per_rank,
             }
 
 
