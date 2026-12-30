@@ -431,7 +431,11 @@ def test_cross_sequence_batch(monkeypatch):
 
     assert sizes == [6]
 
-@pytest.mark.parametrize("backend", ["numpy", "native", "cuda"])
+@pytest.mark.parametrize("backend", [
+    "numpy",
+    pytest.param("native", marks=pytest.mark.native),
+    pytest.param("cuda", marks=pytest.mark.cuda),
+])
 def test_expanded_execution(monkeypatch, backend):
     from perseus.features import batching
 

@@ -3,8 +3,12 @@ import torch
 
 
 @pytest.fixture(autouse=True)
-def cpu_only_pipeline(monkeypatch):
+def cpu_only_pipeline(monkeypatch, request):
     """Use CPU for in-process filtering and for child CLI processes."""
+    if request.node.get_closest_marker("cuda"):
+        if not torch.cuda.is_available():
+            pytest.fail("GPU tests explicitly enabled but CUDA is unavailable")
+        return
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 

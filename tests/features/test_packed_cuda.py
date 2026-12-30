@@ -126,13 +126,13 @@ def packed_batches():
 @pytest.fixture
 def cuda_torch():
     """
-    Skip GPU-specific tests when CUDA is unavailable.
+    Fail if an explicitly requested GPU test cannot run.
     """
 
-    torch = pytest.importorskip("torch")
+    import torch
 
     if not torch.cuda.is_available():
-        pytest.skip("Requires CUDA")
+        pytest.fail("PERSEUS_TEST_CUDA=1 requires visible CUDA hardware and GPU PyTorch")
 
     return torch
 
@@ -359,6 +359,7 @@ def test_cuda_output_layout(
 # Backend dispatch
 # ============================================================
 
+@pytest.mark.cuda
 def test_cuda_backend_selection(
     monkeypatch,
     packed_batches,
@@ -399,6 +400,7 @@ def test_cuda_backend_selection(
 # Exact CUDA feature equivalence
 # ============================================================
 
+@pytest.mark.cuda
 def test_cuda_exact(
     monkeypatch,
     packed_batches,
@@ -466,6 +468,7 @@ def test_cuda_exact(
 # Buffer allocation and reuse
 # ============================================================
 
+@pytest.mark.cuda
 def test_cuda_buffer_reuse(
     monkeypatch,
     packed_batches,
@@ -578,6 +581,7 @@ def test_cuda_buffer_reuse(
 # Taxonomy consistency
 # ============================================================
 
+@pytest.mark.cuda
 def test_cuda_rejects_changed_taxonomy(
     packed_batches,
     cuda_torch,

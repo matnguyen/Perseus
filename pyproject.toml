@@ -72,6 +72,9 @@ perseus = ["models/*.pt", "features/*.cpp", "features/*.cu"]
 [tool.pytest.ini_options]
 markers = [
     "pipeline: slower end-to-end pipeline tests",
+    "cuda: needs the compiled CUDA backend and a visible GPU",
+    "native: needs the compiled native CPU backend",
+    "nsys: requires Nsight Systems on a GPU worker",
     "dev: development-only tests",
 ]
 
