@@ -31,7 +31,7 @@ def add_extract_arguments(parser):
     parser.add_argument(
         "--min-tax-kmers",
         type=int,
-        default=0,
+        default=10,
         help="Minimum k-mers assigned to a taxon for it to be considered",
     )
     parser.add_argument(
